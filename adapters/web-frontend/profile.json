@@ -25,11 +25,6 @@
     "default_model": "gpt-6.3-astra",
     "max_images": 6
   },
-  "budgets_usd": {
-    "low": 4.0,
-    "medium": 12.0,
-    "high": 20.0
-  },
   "effort_signals": {
     "low": [
       "\\bcss\\b",
@@ -77,17 +72,27 @@
     "forbidden_tracked_globs": [
       "*.env",
       ".env",
+      "*/.env",
       ".env.local",
+      "*/.env.local",
       ".env.production",
+      "*/.env.production",
       ".env.production.local",
+      "*/.env.production.local",
       ".env.development.local",
+      "*/.env.development.local",
       ".env.staging",
+      "*/.env.staging",
       "*.key",
       "*.pem",
       "dist/*",
+      "*/dist/*",
       "build/*",
+      "*/build/*",
       ".vite/*",
-      "node_modules/*"
+      "*/.vite/*",
+      "node_modules/*",
+      "*/node_modules/*"
     ],
     "protected_paths": [
       "config/prod/*"

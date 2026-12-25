@@ -25,9 +25,9 @@ Separating **Builder** (code + unit tests + build) from **Orchestrator** (neutra
    - **Pass 1 (`--pass visual`, `max_images: 6`):** Receives only resized neutral captures (desktop + mobile + key interactive states) with neutral state labels (`view_01_desktop_initial.jpg`, `view_02_mobile_initial.jpg`, `view_03_desktop_error_state.jpg`) — zero Builder self-reports or test logs.
    - **Pass 2 (`--pass binary`, `0` images):** Runs `core/diff_guard.py` and/or `adapters/web-frontend/verifier.py`, audits connected components/API client types/a11y semantics, and verifies zero forbidden artifacts (`.env*`, `dist/`, `node_modules/`) are tracked in Git.
 4. **Adaptive Web Effort Signals (`--tier auto`):**
-   - `low` (`$4` cap): CSS tweaks, copy/text/i18n/translation fixes, spacing/padding/margin, contrast, icons, tooltips, badges, placeholders, hover polish.
-   - `medium` (`$12` cap): responsive layouts, state management, API client/OpenAPI alignment, accessibility (`a11y`) & keyboard navigation, form validation, auth/OAuth flows, SSE/streaming UI, charts, modals, routing, hydration/prerender/bundle fixes.
-   - `high` (`$20` cap): full-app redesigns, design system overhauls, framework or SSR migrations, or explicit escalation (`--escalated-from medium`).
+   - `low`: CSS tweaks, copy/text/i18n/translation fixes, spacing/padding/margin, contrast, icons, tooltips, badges, placeholders, hover polish.
+   - `medium`: responsive layouts, state management, API client/OpenAPI alignment, accessibility (`a11y`) & keyboard navigation, form validation, auth/OAuth flows, SSE/streaming UI, charts, modals, routing, hydration/prerender/bundle fixes.
+   - `high`: full-app redesigns, design system overhauls, framework or SSR migrations, or explicit escalation (`--escalated-from medium`).
 
 ---
 

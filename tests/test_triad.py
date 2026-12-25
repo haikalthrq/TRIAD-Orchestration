@@ -256,6 +256,7 @@ class TestWebFrontendAdapter(unittest.TestCase):
         self.assertIn("Bash", bcfg["allowed_tools"])
         self.assertIn("WebFetch", bcfg["disallowed_tools"])
         self.assertEqual(self.profile["reviewer"]["max_images"], 6)
+        self.assertNotIn("budgets_usd", self.profile)
         self.assertEqual(self.profile["verifier"]["command"], "npm test && npm run build")
 
     def test_effort_classification_low_medium_high_and_path_stripping(self) -> None:
@@ -265,7 +266,6 @@ class TestWebFrontendAdapter(unittest.TestCase):
             profile=self.profile,
         )
         self.assertEqual(low.effort, "low")
-        self.assertEqual(low.budget_usd, 4.0)
         self.assertFalse(low.mixed_warning)
 
         # Paths containing medium-signal folder names must not cause false medium escalation.
@@ -283,7 +283,6 @@ class TestWebFrontendAdapter(unittest.TestCase):
             profile=self.profile,
         )
         self.assertEqual(med.effort, "medium")
-        self.assertEqual(med.budget_usd, 12.0)
 
         mixed = orchestrator.classify_effort(
             "Implement responsive modal routing plus tweak CSS contrast, badge copy, tooltip icon, and margin.",
@@ -299,7 +298,6 @@ class TestWebFrontendAdapter(unittest.TestCase):
             profile=self.profile,
         )
         self.assertEqual(high.effort, "high")
-        self.assertEqual(high.budget_usd, 20.0)
 
     def test_cli_dry_run_builder_and_reviewer(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -333,7 +331,8 @@ class TestWebFrontendAdapter(unittest.TestCase):
             )
             plan_b = json.loads(proc_b.stdout)
             self.assertEqual(plan_b["effort"], "medium")
-            self.assertEqual(plan_b["max_budget_usd"], 12.0)
+            self.assertNotIn("max_budget_usd", plan_b)
+            self.assertNotIn("--max-budget-usd", plan_b["command"])
             self.assertIn("--strict-mcp-config", plan_b["command"])
             self.assertIn("--no-chrome", plan_b["command"])
             self.assertIn("--disable-slash-commands", plan_b["command"])
@@ -444,21 +443,72 @@ class TestWebFrontendAdapter(unittest.TestCase):
             self.assertEqual(v_clean["package_name"], "demo-web")
             self.assertEqual(v_clean["env_files_found"], [])
 
-            # 3. Local .env.local flagged by verifier, and tracked dist/ + protected config caught by diff_guard
+            # 3. Local .env.local and *.env flagged by verifier; --allow-env-files warns & passes
             (repo / ".env.local").write_text("API_KEY=dummy\n", encoding="utf-8")
+            (repo / "prod.env").write_text("SECRET=dummy\n", encoding="utf-8")
             v_env = verifier.verify_web_frontend(repo)
             self.assertEqual(v_env["verdict"], "FAIL")
             self.assertIn(".env.local", v_env["env_files_found"])
+            self.assertIn("prod.env", v_env["env_files_found"])
 
+            proc_allow = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "adapters/web-frontend/verifier.py"),
+                    "--web-dir",
+                    str(repo),
+                    "--allow-env-files",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_allow.returncode, 0, proc_allow.stdout + proc_allow.stderr)
+            v_allow = json.loads(proc_allow.stdout)
+            self.assertEqual(v_allow["verdict"], "PASS")
+            self.assertEqual(v_allow["errors"], [])
+            self.assertTrue(v_allow["warnings"])
+            self.assertIn(".env.local", v_allow["env_files_found"])
+            self.assertIn("prod.env", v_allow["env_files_found"])
+
+            # 4. Missing requested npm script (lint absent from package.json -> rc == 2, FAIL)
+            v_missing = verifier.verify_web_frontend(repo, run_lint=True, fail_on_env_files=False)
+            self.assertEqual(v_missing["verdict"], "FAIL")
+            self.assertEqual(v_missing["checks"]["lint"]["rc"], 2)
+
+            # 5. Tracked forbidden files at root + monorepo subdir + protected config caught by diff_guard
             (repo / "dist").mkdir()
             (repo / "dist/app.js").write_text("console.log('built')\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", ".env.local", "dist/app.js"], check=True)
+            (repo / "web/dist").mkdir(parents=True)
+            (repo / "web/.env.local").write_text("API_KEY=dummy\n", encoding="utf-8")
+            (repo / "web/.env.example").write_text("VITE_API_BASE=/api\n", encoding="utf-8")
+            (repo / "web/dist/app.js").write_text("console.log('monorepo')\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "add",
+                    ".env.local",
+                    "prod.env",
+                    "dist/app.js",
+                    "web/.env.local",
+                    "web/.env.example",
+                    "web/dist/app.js",
+                ],
+                check=True,
+            )
             (repo / "config/prod/deploy.yml").write_text("replicas: 2\n", encoding="utf-8")
             g_fail = diff_guard.run_diff_guard(repo, profile=self.profile)
             self.assertEqual(g_fail["verdict"], "FAIL")
             self.assertIn(".env.local", g_fail["forbidden_tracked_violations"])
+            self.assertIn("prod.env", g_fail["forbidden_tracked_violations"])
             self.assertIn("dist/app.js", g_fail["forbidden_tracked_violations"])
+            self.assertIn("web/.env.local", g_fail["forbidden_tracked_violations"])
+            self.assertIn("web/dist/app.js", g_fail["forbidden_tracked_violations"])
             self.assertNotIn(".env.example", g_fail["forbidden_tracked_violations"])
+            self.assertNotIn("web/.env.example", g_fail["forbidden_tracked_violations"])
             self.assertIn("config/prod/deploy.yml", g_fail["protected_path_violations"])
 
 

@@ -39,15 +39,17 @@ def _sha256_file(path: pathlib.Path) -> str:
 
 
 def _find_env_files(web_dir: pathlib.Path) -> list[str]:
-    hits: list[str] = []
-    for p in web_dir.rglob(".env*"):
-        if not p.is_file():
-            continue
-        if any(part in ("node_modules", ".git", "dist", "build") for part in p.parts):
-            continue
-        if p.name in SAFE_ENV_FILENAMES:
-            continue
-        hits.append(p.relative_to(web_dir).as_posix())
+    hits: set[str] = set()
+    for pattern in (".env*", "*.env"):
+        for p in web_dir.rglob(pattern):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(web_dir)
+            if any(part in ("node_modules", ".git", "dist", "build") for part in rel.parts):
+                continue
+            if p.name in SAFE_ENV_FILENAMES:
+                continue
+            hits.add(rel.as_posix())
     return sorted(hits)
 
 
@@ -169,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--allow-env-files",
         action="store_true",
-        help="Warn instead of failing when local .env* files exist on disk (still keep them untracked in Git)",
+        help="Warn instead of failing when local .env* or *.env files exist on disk (still keep them untracked in Git)",
     )
     args = ap.parse_args(argv)
 
