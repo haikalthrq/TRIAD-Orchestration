@@ -241,6 +241,277 @@ class TestDiffGuardIntegration(unittest.TestCase):
             self.assertIn("secret.env", res3["forbidden_tracked_violations"])
 
 
+class TestWebFrontendAdapter(unittest.TestCase):
+    def setUp(self) -> None:
+        self.profile_path = REPO_ROOT / "adapters/web-frontend/profile.json"
+        self.profile = orchestrator.load_profile(self.profile_path)
+
+    def test_profile_schema_and_isolation_defaults(self) -> None:
+        self.assertEqual(self.profile["name"], "web-frontend")
+        bcfg = self.profile["builder"]
+        self.assertIsNone(bcfg["mcp_config"])
+        self.assertTrue(bcfg["strict_mcp"])
+        self.assertTrue(bcfg["no_chrome"])
+        self.assertTrue(bcfg["disable_slash_commands"])
+        self.assertIn("Bash", bcfg["allowed_tools"])
+        self.assertIn("WebFetch", bcfg["disallowed_tools"])
+        self.assertEqual(self.profile["reviewer"]["max_images"], 6)
+        self.assertNotIn("budgets_usd", self.profile)
+        self.assertEqual(self.profile["verifier"]["command"], "npm test && npm run build")
+
+    def test_effort_classification_low_medium_high_and_path_stripping(self) -> None:
+        low = orchestrator.classify_effort(
+            "Micro-fix: improve button contrast, hover margin, and i18n copy placeholder.",
+            role="builder",
+            profile=self.profile,
+        )
+        self.assertEqual(low.effort, "low")
+        self.assertFalse(low.mixed_warning)
+
+        # Paths containing medium-signal folder names must not cause false medium escalation.
+        path_low = orchestrator.classify_effort(
+            "Cosmetic icon spacing and CSS tooltip copy polish in "
+            "/repo/src/components/auth/chart/routing/Button.tsx.",
+            role="builder",
+            profile=self.profile,
+        )
+        self.assertEqual(path_low.effort, "low", f"Expected low after stripping paths, got {path_low}")
+
+        med = orchestrator.classify_effort(
+            "Add responsive form validation, keyboard navigation a11y, and SSE streaming API client state.",
+            role="builder",
+            profile=self.profile,
+        )
+        self.assertEqual(med.effort, "medium")
+
+        mixed = orchestrator.classify_effort(
+            "Implement responsive modal routing plus tweak CSS contrast, badge copy, tooltip icon, and margin.",
+            role="builder",
+            profile=self.profile,
+        )
+        self.assertEqual(mixed.effort, "medium")
+        self.assertTrue(mixed.mixed_warning)
+
+        high = orchestrator.classify_effort(
+            "Full-app redesign and design system overhaul with framework migration.",
+            role="builder",
+            profile=self.profile,
+        )
+        self.assertEqual(high.effort, "high")
+
+    def test_cli_dry_run_builder_and_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            brief = tdp / "brief.md"
+            brief.write_text(
+                "Implement responsive chart panel and keyboard navigation a11y.",
+                encoding="utf-8",
+            )
+            out_dir = tdp / "run"
+
+            proc_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder",
+                    "--prompt",
+                    str(brief),
+                    "--out-dir",
+                    str(out_dir),
+                    "--profile",
+                    str(self.profile_path),
+                    "--tier",
+                    "auto",
+                    "--dry-run",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            plan_b = json.loads(proc_b.stdout)
+            self.assertEqual(plan_b["effort"], "medium")
+            self.assertNotIn("max_budget_usd", plan_b)
+            self.assertNotIn("--max-budget-usd", plan_b["command"])
+            self.assertIn("--strict-mcp-config", plan_b["command"])
+            self.assertIn("--no-chrome", plan_b["command"])
+            self.assertIn("--disable-slash-commands", plan_b["command"])
+            self.assertIn("--disallowedTools", plan_b["command"])
+
+            proc_r1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer",
+                    "--prompt",
+                    str(brief),
+                    "--out-dir",
+                    str(out_dir),
+                    "--pass",
+                    "visual",
+                    "--profile",
+                    str(self.profile_path),
+                    "--images",
+                    "view_01_desktop.jpg",
+                    "view_02_mobile.jpg",
+                    "--dry-run",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            plan_r1 = json.loads(proc_r1.stdout)
+            self.assertTrue(plan_r1["ignore_user_config"])
+            self.assertEqual(plan_r1["image_count"], 2)
+            self.assertIn("--ignore-user-config", plan_r1["command"])
+
+            # Profile caps visual pass at 6 images.
+            with self.assertRaises(ValueError):
+                orchestrator.build_codex_command(
+                    model="gpt-6.3-astra",
+                    effort="low",
+                    workdir=".",
+                    out_md="out.md",
+                    pass_kind="visual",
+                    images=[f"view_0{i}.jpg" for i in range(1, 8)],
+                    max_images=self.profile["reviewer"]["max_images"],
+                )
+
+            proc_r2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer",
+                    "--prompt",
+                    str(brief),
+                    "--out-dir",
+                    str(out_dir),
+                    "--pass",
+                    "binary",
+                    "--profile",
+                    str(self.profile_path),
+                    "--dry-run",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            plan_r2 = json.loads(proc_r2.stdout)
+            self.assertEqual(plan_r2["pass"], "binary")
+            self.assertEqual(plan_r2["image_count"], 0)
+            self.assertIn("read-only", plan_r2["command"])
+
+    def test_diff_guard_and_readonly_verifier(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "web_frontend_verifier", REPO_ROOT / "adapters/web-frontend/verifier.py"
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+            (repo / "package.json").write_text(
+                json.dumps({"name": "demo-web", "scripts": {"test": "vitest run", "build": "vite build"}}),
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.json").write_text(json.dumps({"compilerOptions": {"strict": True}}), encoding="utf-8")
+            (repo / ".env.example").write_text("VITE_API_BASE=/api\n", encoding="utf-8")
+            (repo / "config/prod").mkdir(parents=True)
+            (repo / "config/prod/deploy.yml").write_text("replicas: 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, stdout=subprocess.PIPE)
+
+            # 1. Clean repo passes diff_guard + hashes package.json/tsconfig.json
+            g_clean = diff_guard.run_diff_guard(repo, profile=self.profile)
+            self.assertEqual(g_clean["verdict"], "PASS")
+            self.assertIn("sha256", g_clean["watched_hashes"]["package.json"])
+            self.assertIn("sha256", g_clean["watched_hashes"]["tsconfig.json"])
+
+            # 2. Standalone read-only verifier passes on clean web dir (.env.example allowed)
+            v_clean = verifier.verify_web_frontend(repo)
+            self.assertEqual(v_clean["verdict"], "PASS")
+            self.assertEqual(v_clean["package_name"], "demo-web")
+            self.assertEqual(v_clean["env_files_found"], [])
+
+            # 3. Local .env.local and *.env flagged by verifier; --allow-env-files warns & passes
+            (repo / ".env.local").write_text("API_KEY=dummy\n", encoding="utf-8")
+            (repo / "prod.env").write_text("SECRET=dummy\n", encoding="utf-8")
+            v_env = verifier.verify_web_frontend(repo)
+            self.assertEqual(v_env["verdict"], "FAIL")
+            self.assertIn(".env.local", v_env["env_files_found"])
+            self.assertIn("prod.env", v_env["env_files_found"])
+
+            proc_allow = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "adapters/web-frontend/verifier.py"),
+                    "--web-dir",
+                    str(repo),
+                    "--allow-env-files",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_allow.returncode, 0, proc_allow.stdout + proc_allow.stderr)
+            v_allow = json.loads(proc_allow.stdout)
+            self.assertEqual(v_allow["verdict"], "PASS")
+            self.assertEqual(v_allow["errors"], [])
+            self.assertTrue(v_allow["warnings"])
+            self.assertIn(".env.local", v_allow["env_files_found"])
+            self.assertIn("prod.env", v_allow["env_files_found"])
+
+            # 4. Missing requested npm script (lint absent from package.json -> rc == 2, FAIL)
+            v_missing = verifier.verify_web_frontend(repo, run_lint=True, fail_on_env_files=False)
+            self.assertEqual(v_missing["verdict"], "FAIL")
+            self.assertEqual(v_missing["checks"]["lint"]["rc"], 2)
+
+            # 5. Tracked forbidden files at root + monorepo subdir + protected config caught by diff_guard
+            (repo / "dist").mkdir()
+            (repo / "dist/app.js").write_text("console.log('built')\n", encoding="utf-8")
+            (repo / "web/dist").mkdir(parents=True)
+            (repo / "web/.env.local").write_text("API_KEY=dummy\n", encoding="utf-8")
+            (repo / "web/.env.example").write_text("VITE_API_BASE=/api\n", encoding="utf-8")
+            (repo / "web/dist/app.js").write_text("console.log('monorepo')\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "add",
+                    ".env.local",
+                    "prod.env",
+                    "dist/app.js",
+                    "web/.env.local",
+                    "web/.env.example",
+                    "web/dist/app.js",
+                ],
+                check=True,
+            )
+            (repo / "config/prod/deploy.yml").write_text("replicas: 2\n", encoding="utf-8")
+            g_fail = diff_guard.run_diff_guard(repo, profile=self.profile)
+            self.assertEqual(g_fail["verdict"], "FAIL")
+            self.assertIn(".env.local", g_fail["forbidden_tracked_violations"])
+            self.assertIn("prod.env", g_fail["forbidden_tracked_violations"])
+            self.assertIn("dist/app.js", g_fail["forbidden_tracked_violations"])
+            self.assertIn("web/.env.local", g_fail["forbidden_tracked_violations"])
+            self.assertIn("web/dist/app.js", g_fail["forbidden_tracked_violations"])
+            self.assertNotIn(".env.example", g_fail["forbidden_tracked_violations"])
+            self.assertNotIn("web/.env.example", g_fail["forbidden_tracked_violations"])
+            self.assertIn("config/prod/deploy.yml", g_fail["protected_path_violations"])
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         forbidden_tokens = ("AntaresR4ContractorsYard", "antares-bergun", "C:\\Users\\Haikal", "gho_")

@@ -114,11 +114,12 @@ python -m unittest discover -s tests -v
 | `docs/` | Canonical | `PROTOCOL.md` (5 rules) and `ADAPTER-GUIDE.md` (how to contribute verified adapters) |
 | `templates/` | Ready | Declarative profile schema + Rule 1/Rule 2 brief & review templates |
 | `adapters/roblox-studio/` | **Production-verified** | Generic Roblox Studio single-writer MCP profile, 45 disallowed tools, Lune hook pattern |
+| `adapters/web-frontend/` | **Workflow-verified** | React/TypeScript/Vite profile, isolated multi-viewport visual QA workflow, and read-only `verifier.py` |
 | `examples/generic-code-repo/` | **CI/test-verified** | Minimal generic code repository profile validated by `tests/test_triad.py` |
 | `skills/triad-orchestrator/` | Ready | Portable drop-in `SKILL.md` for AI coding harnesses |
 | `tests/` | Automated | End-to-end unit & integration suite covering every core component |
 
-> **Honesty policy on adapters:** This repo intentionally ships **only** adapters that have been genuinely verified in real workflows (`adapters/roblox-studio/`) or exercised by automated tests (`examples/generic-code-repo/`). Domain adapters such as `web-frontend` or `backend-api` are welcomed via PRs backed by real usage evidence — see [`docs/ADAPTER-GUIDE.md`](docs/ADAPTER-GUIDE.md).
+> **Honesty policy on adapters:** This repo intentionally ships **only** adapters that have been genuinely verified in real workflows (`adapters/roblox-studio/`, `adapters/web-frontend/`) or exercised by automated tests (`examples/generic-code-repo/`). Domain adapters such as `backend-api` or `mobile-native` are welcomed via PRs backed by real usage evidence — see [`docs/ADAPTER-GUIDE.md`](docs/ADAPTER-GUIDE.md).
 
 ---
 
