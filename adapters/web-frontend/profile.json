@@ -1,0 +1,103 @@
+{
+  "name": "web-frontend",
+  "description": "Verified TRIAD profile for web frontend repositories (React/TypeScript/Vite) enforcing single-writer code/build execution, isolated multi-viewport visual QA, and read-only technical verification.",
+  "builder": {
+    "default_model": "claude-opus-5-6",
+    "mcp_config": null,
+    "strict_mcp": true,
+    "no_chrome": true,
+    "disable_slash_commands": true,
+    "allowed_tools": [
+      "Read",
+      "Write",
+      "Edit",
+      "Bash",
+      "Glob",
+      "Grep"
+    ],
+    "disallowed_tools": [
+      "WebFetch",
+      "WebSearch",
+      "NotebookEdit"
+    ]
+  },
+  "reviewer": {
+    "default_model": "gpt-6.3-astra",
+    "max_images": 6
+  },
+  "budgets_usd": {
+    "low": 4.0,
+    "medium": 12.0,
+    "high": 20.0
+  },
+  "effort_signals": {
+    "low": [
+      "\\bcss\\b",
+      "\\bcopy\\b",
+      "\\btext\\b",
+      "\\bmargin\\b",
+      "\\bcontrast\\b",
+      "\\bicon\\b",
+      "\\btooltip\\b",
+      "\\bbadge\\b",
+      "\\bplaceholder\\b",
+      "\\bi18n\\b",
+      "\\btranslation\\b",
+      "\\bhover\\b"
+    ],
+    "medium": [
+      "\\bresponsive\\b",
+      "\\bstate management\\b",
+      "\\bapi client\\b",
+      "\\bopenapi\\b",
+      "\\baccessibility\\b",
+      "\\ba11y\\b",
+      "\\bkeyboard navigation\\b",
+      "\\bform validation\\b",
+      "\\bauth flow\\b",
+      "\\boauth\\b",
+      "\\bsse\\b",
+      "\\bstreaming\\b",
+      "\\bchart\\b",
+      "\\bmodal\\b",
+      "\\brouting\\b",
+      "\\bhydration\\b",
+      "\\bprerender\\b",
+      "\\bbundle\\b"
+    ],
+    "high": [
+      "\\bdesign system overhaul\\b",
+      "\\bframework migration\\b",
+      "\\bfull[- ]app redesign\\b",
+      "\\bfrontend rewrite\\b",
+      "\\bssr migration\\b"
+    ]
+  },
+  "guards": {
+    "forbidden_tracked_globs": [
+      "*.env",
+      ".env",
+      ".env.local",
+      ".env.production",
+      ".env.production.local",
+      ".env.development.local",
+      ".env.staging",
+      "*.key",
+      "*.pem",
+      "dist/*",
+      "build/*",
+      ".vite/*",
+      "node_modules/*"
+    ],
+    "protected_paths": [
+      "config/prod/*"
+    ],
+    "watch_hashes": [
+      "package.json",
+      "tsconfig.json"
+    ]
+  },
+  "verifier": {
+    "command": "npm test && npm run build"
+  }
+}
