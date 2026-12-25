@@ -40,6 +40,7 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 
 ## Key Capabilities
 
+- **Zero-Token Adaptive Repo Bootstrap (`core/auto_profile.py` & `triad init`):** Point `python core/orchestrator.py init --repo /path/to/any-project` (or pass `--profile auto`) at any repository — even stacks without a dedicated adapter or multi-stack monorepos (Python, Rust, Go, Node/TS, Flutter/Dart, Unity/.NET, PHP, JVM, or custom). Inspects real files on disk to synthesize `.triad/profile.json` with verified `verifier.command`s, stack-specific forbidden globs & watched hashes, `visual_pass_applicable`, and tailored effort signals — never guessing scripts that do not exist.
 - **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code model (`--model`) and any Codex CLI model (`-m`), enforcing isolation flags mechanically instead of relying on prose reminders.
 - **Deterministic Adaptive Effort (`--tier auto`):** Zero-token local classifier chooses `low`, `medium`, or `high` from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Emits `MIXED_SCOPE_WARNING` when a single brief mixes cosmetic and heavy engineering tasks, and supports explicit escalation (`--escalated-from low|medium`).
 - **Physical Reviewer Isolation:** Passes `--ignore-user-config` (plus `-c windows.sandbox="unelevated"` on Windows) to Codex CLI so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
@@ -55,6 +56,13 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 ### Prerequisites
 - Python 3.10+ (standard library for core; `pip install pillow` for `make_contact_sheet.py`)
 - Optional CLIs for live agent execution: [Claude Code CLI](https://docs.anthropic.com) (`claude`) and [Codex CLI](https://github.com/openai/codex) (`codex`)
+
+### 0. Auto-bootstrap ANY repository (`$0` tokens, no adapter required)
+```bash
+# Generates <repo>/.triad/profile.json from real files on disk (or pass --stdout to preview)
+python core/orchestrator.py init --repo /path/to/any-project
+```
+Once `.triad/profile.json` exists, `builder`, `reviewer`, `classify`, and `diff_guard.py` auto-load it automatically (or pass `--profile auto` for in-memory on-the-fly discovery without writing any file).
 
 ### 1. Classify a brief's adaptive effort (`$0`, local)
 ```bash
@@ -110,7 +118,7 @@ python -m unittest discover -s tests -v
 
 | Path | Status | Purpose |
 | :--- | :--- | :--- |
-| `core/` | Tested | Cross-platform Python engine, contact-sheet tool, `diff_guard.py`, Windows PS1 shim |
+| `core/` | Tested | Cross-platform Python engine, zero-token `auto_profile.py` (`init`), contact-sheet tool, `diff_guard.py`, Windows PS1 shim |
 | `docs/` | Canonical | `PROTOCOL.md` (5 rules) and `ADAPTER-GUIDE.md` (how to contribute verified adapters) |
 | `templates/` | Ready | Declarative profile schema + Rule 1/Rule 2 brief & review templates |
 | `adapters/roblox-studio/` | **Production-verified** | Generic Roblox Studio single-writer MCP profile, 45 disallowed tools, Lune hook pattern |

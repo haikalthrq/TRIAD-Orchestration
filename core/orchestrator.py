@@ -24,6 +24,11 @@ import sys
 import time
 from typing import Any
 
+try:
+    from core import auto_profile as _auto_profile
+except ImportError:
+    import auto_profile as _auto_profile  # type: ignore[no-redef]
+
 
 DEFAULT_HIGH_PATTERNS = [
     r"\bredesign from scratch\b",
@@ -100,6 +105,24 @@ def load_profile(profile_path: str | pathlib.Path | None) -> dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"Profile not found: {p}")
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def resolve_profile(
+    profile_arg: str | pathlib.Path | None,
+    workdir: str | pathlib.Path = ".",
+) -> tuple[dict[str, Any], str, pathlib.Path | None]:
+    """Resolve an explicit profile path, `--profile auto` in-memory discovery,
+    a repo's `.triad/profile.json`, or core defaults.
+    """
+    if profile_arg is not None and str(profile_arg).strip().lower() == "auto":
+        return _auto_profile.discover_profile(workdir), "auto-discovered", pathlib.Path(workdir).resolve()
+    if profile_arg:
+        p = pathlib.Path(profile_arg)
+        return load_profile(p), "explicit", p.resolve().parent
+    dot_triad = pathlib.Path(workdir).resolve() / ".triad" / "profile.json"
+    if dot_triad.is_file():
+        return load_profile(dot_triad), "repo-dot-triad", dot_triad.parent
+    return {}, "core-defaults", None
 
 
 def classify_effort(
@@ -404,7 +427,7 @@ def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
 
 
 def _cmd_builder(args: argparse.Namespace) -> int:
-    prof = load_profile(args.profile)
+    prof, prof_source, prof_base_dir = resolve_profile(args.profile, args.workdir)
     bcfg = prof.get("builder", {})
     prompt_path = pathlib.Path(args.prompt)
     prompt_text = prompt_path.read_text(encoding="utf-8")
@@ -431,10 +454,18 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         )
 
     mcp_cfg = args.mcp_config or bcfg.get("mcp_config")
-    if mcp_cfg and args.profile and not pathlib.Path(mcp_cfg).is_absolute():
-        cand = pathlib.Path(args.profile).parent / mcp_cfg
-        if cand.exists():
-            mcp_cfg = str(cand.resolve())
+    if mcp_cfg and not pathlib.Path(mcp_cfg).is_absolute():
+        search_roots = []
+        if prof_base_dir:
+            search_roots.append(prof_base_dir)
+        matched_adapter = prof.get("discovery", {}).get("matched_adapter")
+        if matched_adapter:
+            search_roots.append(_auto_profile.TRIAD_ROOT / "adapters" / matched_adapter)
+        for root in search_roots:
+            cand = root / mcp_cfg
+            if cand.exists():
+                mcp_cfg = str(cand.resolve())
+                break
 
     cmd = build_claude_command(
         model=model,
@@ -449,6 +480,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
 
     plan = {
         "role": "builder",
+        "profile_source": prof_source,
         "model": model,
         "tier": args.tier,
         "effort": effort,
@@ -505,10 +537,17 @@ def _cmd_builder(args: argparse.Namespace) -> int:
 
 
 def _cmd_reviewer(args: argparse.Namespace) -> int:
-    prof = load_profile(args.profile)
+    prof, prof_source, _ = resolve_profile(args.profile, args.workdir)
     rcfg = prof.get("reviewer", {})
     prompt_path = pathlib.Path(args.prompt)
     prompt_text = prompt_path.read_text(encoding="utf-8")
+
+    if args.pass_kind == "visual" and prof.get("workflow", {}).get("visual_pass_applicable") is False:
+        print(
+            "NOTE: Profile marks visual_pass_applicable=false (no UI surface detected). "
+            "Proceeding with explicit --pass visual request.",
+            file=sys.stderr,
+        )
 
     model = args.model or rcfg.get("default_model", "gpt-6.3-astra")
     role_key = f"reviewer-{args.pass_kind}"
@@ -540,6 +579,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
 
     plan = {
         "role": role_key,
+        "profile_source": prof_source,
         "model": model,
         "pass": args.pass_kind,
         "tier": args.tier,
@@ -596,10 +636,36 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
 
 
 def _cmd_classify(args: argparse.Namespace) -> int:
-    prof = load_profile(args.profile)
+    prof, _, _ = resolve_profile(args.profile, args.workdir)
     text = pathlib.Path(args.prompt).read_text(encoding="utf-8")
     dec = classify_effort(text, role=args.role, escalated_from=args.escalated_from, profile=prof)
     print(json.dumps(dataclasses.asdict(dec), indent=2))
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    if args.stdout:
+        prof = _auto_profile.discover_profile(args.repo)
+        print(json.dumps(prof, indent=2))
+        return 0
+    target, prof = _auto_profile.write_discovered_profile(
+        args.repo,
+        out_path=args.out or None,
+        force=args.force,
+    )
+    summary = {
+        "profile_path": str(target),
+        "name": prof["name"],
+        "detected_stacks": prof["discovery"]["detected_stacks"],
+        "matched_adapter": prof["discovery"]["matched_adapter"],
+        "visual_pass_applicable": prof["workflow"]["visual_pass_applicable"],
+        "recommended_passes": prof["workflow"]["recommended_passes"],
+        "verifier_command": prof["verifier"]["command"],
+        "watch_hashes": prof["guards"]["watch_hashes"],
+        "evidence": prof["discovery"]["evidence"],
+        "notes": prof["discovery"]["notes"],
+    }
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -612,11 +678,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="triad", description="TRIAD-Orchestration model-agnostic CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    pi = sub.add_parser("init", help="Auto-detect repo stack(s) and generate .triad/profile.json ($0 tokens)")
+    pi.add_argument("--repo", default=".", help="Target repository directory to inspect")
+    pi.add_argument("--out", default="", help="Output profile JSON path (default: <repo>/.triad/profile.json)")
+    pi.add_argument("--force", action="store_true", help="Overwrite existing profile if present")
+    pi.add_argument("--stdout", action="store_true", help="Print discovered profile JSON to stdout without writing")
+    pi.set_defaults(func=_cmd_init)
+
     pb = sub.add_parser("builder", help="Run Builder CLI with strict isolation and adaptive effort")
     pb.add_argument("--prompt", required=True)
     pb.add_argument("--out-dir", required=True)
     pb.add_argument("--workdir", default=".")
-    pb.add_argument("--profile", default=None)
+    pb.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
     pb.add_argument("--model", default=None)
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pb.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
@@ -632,7 +705,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--out-dir", required=True)
     pr.add_argument("--pass", dest="pass_kind", choices=["visual", "binary"], required=True)
     pr.add_argument("--workdir", default=".")
-    pr.add_argument("--profile", default=None)
+    pr.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
     pr.add_argument("--model", default=None)
     pr.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pr.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
@@ -647,7 +720,8 @@ def main(argv: list[str] | None = None) -> int:
     pc.add_argument("--prompt", required=True)
     pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary"], default="builder")
     pc.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
-    pc.add_argument("--profile", default=None)
+    pc.add_argument("--workdir", default=".")
+    pc.add_argument("--profile", default=None, help="Path to profile.json, 'auto', or omit to use <workdir>/.triad/profile.json")
     pc.set_defaults(func=_cmd_classify)
 
     pl = sub.add_parser("ledger", help="Summarize JSONL cost/token telemetry ledger")

@@ -14,7 +14,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from core import diff_guard, make_contact_sheet, orchestrator
+from core import auto_profile, diff_guard, make_contact_sheet, orchestrator
 
 
 class TestAdaptiveEffortClassifier(unittest.TestCase):
@@ -684,6 +684,207 @@ class TestRobloxStreamingAudit(unittest.TestCase):
             self.assertEqual(rep_bad["verdict"], "FAIL")
             self.assertTrue(any("scripts changed" in x for x in rep_bad["p0_issues"]))
             self.assertTrue(any("Terrain slot 42 dropped" in x for x in rep_bad["p0_issues"]))
+
+
+class TestAutoProfileAndInit(unittest.TestCase):
+    def test_detects_python_backend_and_skips_visual_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            (repo / "pyproject.toml").write_text(
+                '[project]\nname = "billing-api"\ndependencies = ["fastapi", "pytest"]\n',
+                encoding="utf-8",
+            )
+            (repo / "tests").mkdir()
+            (repo / "tests/test_api.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+
+            prof = auto_profile.discover_profile(repo)
+            self.assertEqual(prof["discovery"]["detected_stacks"], ["python"])
+            self.assertIsNone(prof["discovery"]["matched_adapter"])
+            self.assertFalse(prof["workflow"]["visual_pass_applicable"])
+            self.assertEqual(prof["workflow"]["recommended_passes"], ["binary"])
+            self.assertEqual(prof["verifier"]["command"], "pytest")
+            self.assertIn(".venv/*", prof["guards"]["forbidden_tracked_globs"])
+            self.assertIn("pyproject.toml", prof["guards"]["watch_hashes"])
+
+    def test_detects_rust_and_go_unadapted_stacks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rust_repo = pathlib.Path(td) / "rust_cli"
+            rust_repo.mkdir()
+            (rust_repo / "Cargo.toml").write_text('[package]\nname = "fast-cli"\n', encoding="utf-8")
+            (rust_repo / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+            rprof = auto_profile.discover_profile(rust_repo)
+            self.assertEqual(rprof["discovery"]["detected_stacks"], ["rust"])
+            self.assertFalse(rprof["workflow"]["visual_pass_applicable"])
+            self.assertEqual(rprof["verifier"]["command"], "cargo test")
+            self.assertIn("target/*", rprof["guards"]["forbidden_tracked_globs"])
+            self.assertIn("Cargo.lock", rprof["guards"]["watch_hashes"])
+
+            go_repo = pathlib.Path(td) / "go_svc"
+            go_repo.mkdir()
+            (go_repo / "go.mod").write_text("module example.com/svc\ngo 1.23\n", encoding="utf-8")
+            gprof = auto_profile.discover_profile(go_repo)
+            self.assertEqual(gprof["discovery"]["detected_stacks"], ["go"])
+            self.assertFalse(gprof["workflow"]["visual_pass_applicable"])
+            self.assertEqual(gprof["verifier"]["command"], "go test ./...")
+
+    def test_detects_multistack_monorepo_with_pnpm_and_python(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            (repo / "web").mkdir()
+            (repo / "web/pnpm-lock.yaml").write_text("lockfileVersion: 9.0\n", encoding="utf-8")
+            (repo / "web/package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "app-web",
+                        "dependencies": {"react": "^19.0.0", "vite": "^6.0.0"},
+                        "scripts": {"test": "vitest run", "build": "vite build"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "api/tests").mkdir(parents=True)
+            (repo / "api/pyproject.toml").write_text('[project]\nname="api"\n[tool.pytest.ini_options]\n', encoding="utf-8")
+            (repo / "api/tests/test_health.py").write_text("def test_h(): assert True\n", encoding="utf-8")
+
+            prof = auto_profile.discover_profile(repo)
+            self.assertEqual(set(prof["discovery"]["detected_stacks"]), {"web-frontend", "python"})
+            self.assertIsNone(prof["discovery"]["matched_adapter"])
+            self.assertTrue(prof["workflow"]["visual_pass_applicable"])
+            self.assertIn("pnpm --dir web test", prof["verifier"]["commands"])
+            self.assertIn("pnpm --dir web run build", prof["verifier"]["commands"])
+            self.assertIn("pytest api", prof["verifier"]["commands"])
+            self.assertIn("web/package.json", prof["guards"]["watch_hashes"])
+            self.assertIn("api/pyproject.toml", prof["guards"]["watch_hashes"])
+
+    def test_matches_builtin_adapters_and_skips_stub_npm_test(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rbx = pathlib.Path(td) / "rbx_game"
+            rbx.mkdir()
+            (rbx / "default.project.json").write_text('{"name":"demo"}', encoding="utf-8")
+            (rbx / "wally.toml").write_text('[package]\nname="demo"\n', encoding="utf-8")
+            p_rbx = auto_profile.discover_profile(rbx)
+            self.assertEqual(p_rbx["discovery"]["matched_adapter"], "roblox-studio")
+            self.assertEqual(len(p_rbx["builder"]["disallowed_tools"]), 45)
+            self.assertTrue(p_rbx["workflow"]["visual_pass_applicable"])
+
+            web = pathlib.Path(td) / "stub_web"
+            web.mkdir()
+            (web / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "stub-web",
+                        "dependencies": {"react": "^19.0.0"},
+                        "scripts": {"test": 'echo "Error: no test specified" && exit 1', "build": "vite build"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p_web = auto_profile.discover_profile(web)
+            self.assertEqual(p_web["discovery"]["matched_adapter"], "web-frontend")
+            self.assertEqual(p_web["verifier"]["command"], "npm run build")
+
+    def test_unknown_stack_fallback_never_invents_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            (repo / "README.md").write_text("# Custom DSL project\n", encoding="utf-8")
+            prof = auto_profile.discover_profile(repo)
+            self.assertEqual(prof["discovery"]["detected_stacks"], ["generic"])
+            self.assertIsNone(prof["verifier"]["command"])
+            self.assertFalse(prof["workflow"]["visual_pass_applicable"])
+            self.assertIn(".env.local", prof["guards"]["forbidden_tracked_globs"])
+
+            # If a Makefile genuinely defines `test:`, it is discovered honestly
+            (repo / "Makefile").write_text("build:\n\techo build\ntest:\n\techo ok\n", encoding="utf-8")
+            prof2 = auto_profile.discover_profile(repo)
+            self.assertEqual(prof2["verifier"]["command"], "make test")
+
+    def test_cli_init_dot_triad_autoload_and_profile_auto_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "pyproject.toml").write_text('[project]\nname="svc"\n', encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests/test_sample.py").write_text("import unittest\nclass T(unittest.TestCase):\n def test_x(self): self.assertTrue(True)\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, stdout=subprocess.PIPE)
+
+            brief = repo / "brief.md"
+            brief.write_text("Refactor async parser pipeline for better performance.", encoding="utf-8")
+            out_dir = repo / "qa_out"
+
+            # 1. --profile auto resolves on the fly without writing .triad/profile.json
+            p_auto = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder",
+                    "--prompt", str(brief),
+                    "--out-dir", str(out_dir),
+                    "--workdir", str(repo),
+                    "--profile", "auto",
+                    "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_auto = json.loads(p_auto.stdout)
+            self.assertEqual(plan_auto["profile_source"], "auto-discovered")
+            self.assertEqual(plan_auto["effort"], "medium")
+            self.assertFalse((repo / ".triad/profile.json").exists())
+
+            # 2. `triad init` writes .triad/profile.json and refuses overwrite without --force
+            p_init = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "init", "--repo", str(repo)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            init_summary = json.loads(p_init.stdout)
+            self.assertEqual(init_summary["detected_stacks"], ["python"])
+            self.assertEqual(init_summary["verifier_command"], "python -m unittest discover -s tests")
+            self.assertTrue((repo / ".triad/profile.json").is_file())
+
+            p_dup = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "init", "--repo", str(repo)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            self.assertNotEqual(p_dup.returncode, 0)
+
+            # 3. Omitting --profile automatically loads <workdir>/.triad/profile.json
+            p_dot = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder",
+                    "--prompt", str(brief),
+                    "--out-dir", str(out_dir),
+                    "--workdir", str(repo),
+                    "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            self.assertEqual(json.loads(p_dot.stdout)["profile_source"], "repo-dot-triad")
+
+            # 4. diff_guard.py --profile auto runs the discovered verifier & passes
+            p_dg = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/diff_guard.py"),
+                    "--repo", str(repo),
+                    "--profile", "auto",
+                    "--run-verifier",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            dg_res = json.loads(p_dg.stdout)
+            self.assertEqual(dg_res["verdict"], "PASS")
+            self.assertEqual(dg_res["custom_verifier"]["rc"], 0)
+
+    def test_dogfood_discovers_triad_repo_itself(self) -> None:
+        prof = auto_profile.discover_profile(REPO_ROOT)
+        self.assertEqual(prof["discovery"]["detected_stacks"], ["python"])
+        self.assertEqual(prof["verifier"]["command"], "python -m unittest discover -s tests")
+        self.assertFalse(prof["workflow"]["visual_pass_applicable"])
+        self.assertIn("tests/test_triad.py", prof["discovery"]["evidence"])
 
 
 class TestRepoHygiene(unittest.TestCase):

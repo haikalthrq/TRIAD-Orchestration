@@ -16,6 +16,11 @@ import subprocess
 import sys
 from typing import Any
 
+try:
+    from core import auto_profile as _auto_profile
+except ImportError:
+    import auto_profile as _auto_profile  # type: ignore[no-redef]
+
 
 def _git(repo: pathlib.Path, *args: str) -> str:
     proc = subprocess.run(
@@ -126,16 +131,25 @@ def run_diff_guard(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Universal Pass 2 Git/protected-path/hash verifier.")
     ap.add_argument("--repo", default=".", help="Path to target Git repository")
-    ap.add_argument("--profile", default=None, help="Optional project-profile.json path")
+    ap.add_argument("--profile", default=None, help="Optional profile.json path, 'auto' for on-the-fly discovery, or omit to auto-load <repo>/.triad/profile.json")
     ap.add_argument("--expected-head", default=None, help="Fail if HEAD does not match this SHA")
     ap.add_argument("--base-ref", default="HEAD", help="Optional commit/branch ref for committed diff check")
     ap.add_argument("--hash-files", nargs="*", default=[], help="Extra repo-relative files to SHA-256 hash")
     ap.add_argument("--run-verifier", action="store_true", help="Also execute profile verifier.command")
     args = ap.parse_args(argv)
 
-    prof = json.loads(pathlib.Path(args.profile).read_text(encoding="utf-8")) if args.profile else {}
+    repo_path = pathlib.Path(args.repo).resolve()
+    if args.profile and args.profile.strip().lower() == "auto":
+        prof = _auto_profile.discover_profile(repo_path)
+    elif args.profile:
+        prof = json.loads(pathlib.Path(args.profile).read_text(encoding="utf-8"))
+    elif (repo_path / ".triad" / "profile.json").is_file():
+        prof = json.loads((repo_path / ".triad" / "profile.json").read_text(encoding="utf-8"))
+    else:
+        prof = {}
+
     res = run_diff_guard(
-        pathlib.Path(args.repo).resolve(),
+        repo_path,
         profile=prof,
         expected_head=args.expected_head,
         base_ref=args.base_ref,

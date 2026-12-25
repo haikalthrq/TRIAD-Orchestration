@@ -2,6 +2,8 @@
 
 An **adapter** adapts TRIAD's domain-agnostic `core/` engine to a specific stack or tool environment (e.g., Roblox Studio, Next.js/Playwright web apps, Rust/Python backend services, Unity/Godot) via declarative configuration and a transparent read-only verifier.
 
+> **Using TRIAD on an unadapted project right now?** You do not need to author a full adapter first. Run `python core/orchestrator.py init --repo /path/to/project` (or pass `--profile auto`) to synthesize a tailored `.triad/profile.json` directly from the project's manifests on disk (`$0` tokens). Promote that config into `adapters/<name>/` only after validating it in real workflow passes.
+
 ---
 
 ## Honest-Adapter Rule
@@ -44,6 +46,10 @@ adapters/<adapter-name>/
   "reviewer": {
     "default_model": "gpt-6.3-astra",
     "max_images": 6
+  },
+  "workflow": {
+    "visual_pass_applicable": false,
+    "recommended_passes": ["binary"]
   },
   "effort_signals": {
     "low": ["\\bcss\\b", "\\bspacing\\b", "\\bcopy\\b"],

@@ -4,13 +4,29 @@
 
 .EXAMPLE
   . .\core\invoke_agents.ps1
-  Invoke-TriadBuilder  -PromptFile .\brief.md -OutDir .\qa -Profile .\adapters\roblox-studio\profile.json -DryRun
+  Initialize-TriadProfile -Repo C:\path\to\any-project
+  Invoke-TriadBuilder  -PromptFile .\brief.md -OutDir .\qa -Profile auto -DryRun
   Invoke-TriadReviewer -PromptFile .\p1.md -OutDir .\qa -Pass visual -Images .\view1.jpg -DryRun
 #>
 Set-StrictMode -Version Latest
 
 $script:TriadRoot = Split-Path -Parent $PSScriptRoot
 $script:OrchestratorPy = Join-Path $PSScriptRoot 'orchestrator.py'
+
+function Initialize-TriadProfile {
+    [CmdletBinding()]
+    param(
+        [string]$Repo = '.',
+        [string]$Out = '',
+        [switch]$Force,
+        [switch]$Stdout
+    )
+    $pyArgs = @($script:OrchestratorPy, 'init', '--repo', $Repo)
+    if ($Out)    { $pyArgs += @('--out', $Out) }
+    if ($Force)  { $pyArgs += '--force' }
+    if ($Stdout) { $pyArgs += '--stdout' }
+    & python @pyArgs
+}
 
 function Invoke-TriadBuilder {
     [CmdletBinding()]

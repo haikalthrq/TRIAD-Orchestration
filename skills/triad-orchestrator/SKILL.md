@@ -9,6 +9,9 @@ Use this skill when acting as the **Orchestrator** coordinating a separate **Bui
 
 ## Workflow (Follow Strictly)
 
+0. **Adaptive Repo Bootstrap (Zero-Token, Any Stack):**
+   - If the target repository has no `.triad/profile.json` and no explicit adapter passed, run `python core/orchestrator.py init --repo <repo>` (or `--stdout` / `--profile auto` for read-only discovery).
+   - Inspect `workflow.visual_pass_applicable` and `verifier.command` from the generated profile: skip browser/screenshot Pass 1 when the repo has no visual/UI surface (or when UI files were untouched), and run Pass 2 technical verification only.
 1. **Backup & Read-Only Discovery (Factual Context Index):**
    - Create a local checkpoint/backup if modifying binary or non-Git artifacts.
    - Run **1 fast read-only discovery command** to collect raw paths, counts, or existing symbols.
