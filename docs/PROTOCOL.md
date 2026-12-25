@@ -57,7 +57,7 @@ Never rely on prose instructions alone to prevent token bloat or accidental tool
   - `--strict-mcp-config` with a minimal task-only MCP config JSON
   - `--no-chrome` and `--disable-slash-commands` (eliminates 100+ slash command & skill definitions from every turn)
   - Explicit `--allowedTools` and `--disallowedTools` stripping all unused MCP tools and destructive/publish endpoints
-  - Hard `--max-budget-usd` safety ceiling
+  - Adaptive `--effort` (`low` / `medium` / `high`) without artificial USD hard caps that could terminate a pass mid-save
 - **Reviewer CLI (`codex exec`):**
   - `--ignore-user-config` (physically eliminates all user MCP servers, plugins, and Stop hooks)
   - `-c approval_policy="never"` (and `-c windows.sandbox="unelevated"` on Windows so read-only local verifiers run cleanly)
@@ -72,10 +72,10 @@ LLM CLI cost scales **quadratically `O(N²)`** with session length when screensh
 
 1. **Short Scoped Sessions:** Limit each Builder session to `<= 2–3` focused targets (~20–60 turns). Split mixed cosmetic + heavy engineering scopes into separate fresh-context sessions.
 2. **Adaptive Effort (`--tier auto`) + Escalation Ladder:**
-   - `low` (`\$4` default cap): cosmetic polish, colors, spacing, foliage, copy, micro-fixes, delta reviews.
-   - `medium` (`\$12` default cap): heavy 3D/math/geometry, refactors, migrations, concurrency, full visual/technical milestones.
-   - `high` (`\$20` default cap): full-system/district redesigns from scratch OR explicit escalation (`--escalated-from medium`) after a `medium` pass stalls on a real P0 blocker. Never start at `high` by default.
-3. **Zero-Taste Mechanical Offload:** Execute deterministic mechanical housekeeping (backups, hash checks, reparenting, single numeric offsets, renaming) directly in Orchestrator scripts (`\$0` Builder quota).
+   - `low`: cosmetic polish, colors, spacing, foliage, copy, micro-fixes, delta reviews.
+   - `medium`: heavy 3D/math/geometry, refactors, migrations, concurrency, full visual/technical milestones.
+   - `high`: full-system/district redesigns from scratch OR explicit escalation (`--escalated-from medium`) after a `medium` pass stalls on a real P0 blocker. Never start at `high` by default.
+3. **Zero-Taste Mechanical Offload:** Execute deterministic mechanical housekeeping (backups, hash checks, reparenting, single numeric offsets, renaming) directly in Orchestrator scripts (`$0` Builder quota).
 4. **1-Turn Contact Sheets:** Orchestrator verifies capture framing via 1 `contact_sheet.jpg` read instead of reading N individual screenshots sequentially.
 5. **Anti-Ping-Pong Escalation:** Cap visual critic iterations at 1–2 passes; once structural defects are closed and only subjective taste remains, escalate directly to the human Owner.
 6. **Transparent Telemetry:** Append every run to a JSONL ledger (`--ledger`) to verify real cost/token/duration efficiency.

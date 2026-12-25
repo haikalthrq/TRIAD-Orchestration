@@ -45,11 +45,6 @@ adapters/<adapter-name>/
     "default_model": "gpt-6.3-astra",
     "max_images": 6
   },
-  "budgets_usd": {
-    "low": 4.0,
-    "medium": 12.0,
-    "high": 20.0
-  },
   "effort_signals": {
     "low": ["\\bcss\\b", "\\bspacing\\b", "\\bcopy\\b"],
     "medium": ["\\bstate management\\b", "\\bapi contract\\b", "\\bmigration\\b"],

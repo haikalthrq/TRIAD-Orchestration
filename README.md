@@ -11,7 +11,7 @@ Built from real production multi-agent runs where unchecked 250-turn sessions, l
 ```mermaid
 flowchart LR
     O["Orchestrator\n(Any Host Agent)\n• Scopes short sessions\n• Factual Context Index\n• 1-turn Contact Sheet\n• Zero-taste mechanical fixes"]
-    B["Builder CLI\n(Claude Code CLI — any model)\n• Single-writer access\n• --strict-mcp-config\n• --disable-slash-commands\n• Adaptive effort + budget cap"]
+    B["Builder CLI\n(Claude Code CLI — any model)\n• Single-writer access\n• --strict-mcp-config\n• --disable-slash-commands\n• Adaptive effort (low/med/high)"]
     R1["Reviewer Pass 1\n(Codex CLI — any model)\n• Pure Visual / UX Diff\n• --ignore-user-config\n• 0 MCPs / 0 Stop hooks"]
     R2["Reviewer Pass 2\n(Codex CLI — any model)\n• Read-only Technical Audit\n• Transparent repo verifier\n• Delta or full scope"]
 
@@ -31,7 +31,7 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 
 | Role | Before TRIAD Optimization | With TRIAD Optimization | Measured Delta |
 | :--- | :--- | :--- | :--- |
-| **Builder (Claude CLI)** | `\$15.45–\$20.95` (`228–281` turns, `116` slash cmds + `84` skills loaded per turn) | **`\$1.29`** (`34` turns, `0` slash cmds, `0` skills, `45` unused MCP tools stripped) | **`-92%` cost** |
+| **Builder (Claude CLI)** | `$15.45–$20.95` (`228–281` turns, `116` slash cmds + `84` skills loaded per turn) | **`$1.29`** (`34` turns, `0` slash cmds, `0` skills, `45` unused MCP tools stripped) | **`-92%` cost** |
 | **Reviewer Pass 1 (Visual)** | `40,530` tokens (`3m 09s`, `4` Stop hooks, `4` MCP calls) | **`8,815` tokens** (`25.7s`, `0` Stop hooks, `0` MCP calls via `--ignore-user-config`) | **`-78%` tokens** |
 | **Reviewer Pass 2 (Technical)** | `108,691` tokens (`14m 02s`, rewrote binary parser from scratch every `--ephemeral` run) | **`29,281` tokens** (`8m 10s`, transparent repo verifier + delta checks, `0` hooks/MCPs) | **`-73%` tokens** |
 | **Orchestrator Inspection** | `2.45 MB` raw captures & ~16 sequential read turns | **`336 KB` (`-86%`)** resized JPEGs + **1 labeled contact sheet (`1` read turn)** | **`~85%` fewer turns** |
@@ -41,7 +41,7 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 ## Key Capabilities
 
 - **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code model (`--model`) and any Codex CLI model (`-m`), enforcing isolation flags mechanically instead of relying on prose reminders.
-- **Deterministic Adaptive Effort (`--tier auto`):** Zero-token local classifier chooses `low` (`\$4` cap), `medium` (`\$12` cap), or `high` (`\$20` cap) from brief signals while stripping file/instance paths so folder names never trigger false escalations. Emits `MIXED_SCOPE_WARNING` when a single brief mixes cosmetic and heavy engineering tasks, and supports explicit escalation (`--escalated-from low|medium`).
+- **Deterministic Adaptive Effort (`--tier auto`):** Zero-token local classifier chooses `low`, `medium`, or `high` from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Emits `MIXED_SCOPE_WARNING` when a single brief mixes cosmetic and heavy engineering tasks, and supports explicit escalation (`--escalated-from low|medium`).
 - **Physical Reviewer Isolation:** Passes `--ignore-user-config` (plus `-c windows.sandbox="unelevated"` on Windows) to Codex CLI so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
 - **1-Turn Visual Contact Sheets (`core/make_contact_sheet.py`):** Resizes captures to `1024–1280px` JPEG for Reviewer Pass 1 and composes one labeled grid image for the Orchestrator.
 - **Universal Pass 2 Verifier (`core/diff_guard.py`):** Transparent read-only check for Git HEAD/status hygiene, forbidden tracked file globs, protected-path diffs, file SHA-256 manifests, and optional project verifier commands.

@@ -23,7 +23,6 @@ function Invoke-TriadBuilder {
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
         [ValidateSet('','low','medium','high')][string]$Effort = '',
         [ValidateSet('','low','medium')][string]$EscalatedFrom = '',
-        [double]$MaxBudgetUsd = 0,
         [string]$McpConfig = '',
         [string]$RunName = 'builder',
         [string]$Ledger = '',
@@ -34,7 +33,6 @@ function Invoke-TriadBuilder {
     if ($Model)         { $pyArgs += @('--model', $Model) }
     if ($Effort)        { $pyArgs += @('--effort', $Effort) }
     if ($EscalatedFrom) { $pyArgs += @('--escalated-from', $EscalatedFrom) }
-    if ($MaxBudgetUsd -gt 0) { $pyArgs += @('--max-budget-usd', [string]$MaxBudgetUsd) }
     if ($McpConfig)     { $pyArgs += @('--mcp-config', $McpConfig) }
     if ($Ledger)        { $pyArgs += @('--ledger', $Ledger) }
     if ($DryRun)        { $pyArgs += '--dry-run' }

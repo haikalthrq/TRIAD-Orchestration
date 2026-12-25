@@ -26,7 +26,6 @@ class TestAdaptiveEffortClassifier(unittest.TestCase):
             profile=self.roblox_profile,
         )
         self.assertEqual(dec.effort, "low")
-        self.assertEqual(dec.budget_usd, 4.0)
         self.assertFalse(dec.mixed_warning)
 
     def test_path_stripping_prevents_false_medium_on_dotted_paths(self) -> None:
@@ -45,7 +44,6 @@ class TestAdaptiveEffortClassifier(unittest.TestCase):
             profile=self.roblox_profile,
         )
         self.assertEqual(dec.effort, "medium")
-        self.assertEqual(dec.budget_usd, 12.0)
 
     def test_mixed_scope_warning(self) -> None:
         dec = orchestrator.classify_effort(
@@ -63,7 +61,6 @@ class TestAdaptiveEffortClassifier(unittest.TestCase):
             profile=self.roblox_profile,
         )
         self.assertEqual(dec.effort, "high")
-        self.assertEqual(dec.budget_usd, 20.0)
 
     def test_escalation_ladder(self) -> None:
         d1 = orchestrator.classify_effort("Typo and docs polish.", role="builder", escalated_from="low", profile=self.generic_profile)
@@ -90,7 +87,6 @@ class TestModelAgnosticCommandBuilders(unittest.TestCase):
             cmd = orchestrator.build_claude_command(
                 model=model,
                 effort="low",
-                max_budget_usd=4.0,
                 mcp_config="studio_mcp.example.json",
                 allowed_tools=bcfg["allowed_tools"],
                 disallowed_tools=bcfg["disallowed_tools"],
@@ -99,7 +95,7 @@ class TestModelAgnosticCommandBuilders(unittest.TestCase):
             self.assertIn("--strict-mcp-config", cmd)
             self.assertIn("--no-chrome", cmd)
             self.assertIn("--disable-slash-commands", cmd)
-            self.assertIn("--max-budget-usd", cmd)
+            self.assertNotIn("--max-budget-usd", cmd)
             self.assertIn(model, cmd)
             self.assertEqual(len(bcfg["disallowed_tools"]), 45)
 

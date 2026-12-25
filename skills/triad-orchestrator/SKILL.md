@@ -18,7 +18,7 @@ Use this skill when acting as the **Orchestrator** coordinating a separate **Bui
    - Include only: target repo/artifact, safety invariants, verbatim user goals + canonical references, unfiltered prior defects, and the read-only Factual Context Index. Never dictate micro-recipes.
    - If a task mixes cosmetic (`low`) and heavy engineering (`medium`) work, split it into 2 short sessions.
 3. **Run Builder via `core/orchestrator.py builder --tier auto`:**
-   - Enforces `--strict-mcp-config`, `--no-chrome`, `--disable-slash-commands`, `--disallowedTools`, adaptive `--effort` (`low`/`medium`/`high`), and hard `--max-budget-usd`.
+   - Enforces `--strict-mcp-config`, `--no-chrome`, `--disable-slash-commands`, `--disallowedTools`, and adaptive `--effort` (`low`/`medium`/`high`) with no artificial USD hard cap.
    - Maintain single-writer exclusivity: never mutate the target workspace/tool while Builder is running.
 4. **Capture Neutral Evidence & 1-Turn Contact Sheet (Visual Tasks Only):**
    - Run `python core/make_contact_sheet.py --inputs ... --out-dir ... --max-width 1280` (use `1024` for narrow micro-fixes).

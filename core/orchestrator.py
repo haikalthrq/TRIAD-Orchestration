@@ -72,13 +72,9 @@ DEFAULT_LOW_PATTERNS = [
     r"\blabel\b",
 ]
 
-DEFAULT_BUDGETS = {"low": 4.0, "medium": 12.0, "high": 20.0}
-
-
 @dataclasses.dataclass
 class EffortDecision:
     effort: str
-    budget_usd: float
     reason: str
     mixed_warning: bool
     signals: dict[str, int]
@@ -115,7 +111,6 @@ def classify_effort(
     """Deterministically classify task workload into low / medium / high."""
     prof = profile or {}
     signals_cfg = prof.get("effort_signals", {})
-    budgets_cfg = {**DEFAULT_BUDGETS, **prof.get("budgets_usd", {})}
 
     high_patterns = DEFAULT_HIGH_PATTERNS + list(signals_cfg.get("high", []))
     med_patterns = DEFAULT_MEDIUM_PATTERNS + list(signals_cfg.get("medium", []))
@@ -175,7 +170,6 @@ def classify_effort(
 
     return EffortDecision(
         effort=effort,
-        budget_usd=float(budgets_cfg[effort]),
         reason=reason,
         mixed_warning=mixed_warning,
         signals={"high": len(high_hits), "medium": len(med_hits), "low": len(low_hits)},
@@ -284,7 +278,6 @@ def build_claude_command(
     *,
     model: str,
     effort: str,
-    max_budget_usd: float,
     mcp_config: str | None = None,
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
@@ -301,8 +294,6 @@ def build_claude_command(
         model,
         "--effort",
         effort,
-        "--max-budget-usd",
-        f"{max_budget_usd:g}",
     ]
     if mcp_config:
         cmd += ["--mcp-config", mcp_config]
@@ -421,16 +412,14 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     model = args.model or bcfg.get("default_model", "claude-opus-5-6")
     if args.effort:
         effort = args.effort
-        budget = float(args.max_budget_usd or prof.get("budgets_usd", {}).get(effort, DEFAULT_BUDGETS[effort]))
         reason = "explicit --effort override"
         mixed = False
     elif args.tier == "auto":
         dec = classify_effort(prompt_text, role="builder", escalated_from=args.escalated_from, profile=prof)
-        effort, budget, reason, mixed = dec.effort, (args.max_budget_usd or dec.budget_usd), dec.reason, dec.mixed_warning
+        effort, reason, mixed = dec.effort, dec.reason, dec.mixed_warning
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         effort = tier_map[args.tier]
-        budget = float(args.max_budget_usd or prof.get("budgets_usd", {}).get(effort, DEFAULT_BUDGETS[effort]))
         reason = f"fixed --tier {args.tier}"
         mixed = False
 
@@ -450,7 +439,6 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     cmd = build_claude_command(
         model=model,
         effort=effort,
-        max_budget_usd=budget,
         mcp_config=mcp_cfg,
         allowed_tools=bcfg.get("allowed_tools"),
         disallowed_tools=bcfg.get("disallowed_tools"),
@@ -466,7 +454,6 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "effort": effort,
         "effort_reason": reason,
         "mixed_warning": mixed,
-        "max_budget_usd": budget,
         "disallowed_tools_count": len(bcfg.get("disallowed_tools", [])),
         "command": cmd,
     }
@@ -634,7 +621,6 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pb.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
     pb.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
-    pb.add_argument("--max-budget-usd", type=float, default=0.0)
     pb.add_argument("--mcp-config", default=None)
     pb.add_argument("--run-name", default="builder")
     pb.add_argument("--ledger", default=None)
