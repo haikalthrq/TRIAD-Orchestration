@@ -16,9 +16,10 @@ Roblox Studio workflows expose **50+ MCP tools** (asset generators, cloud deploy
 3. **Adaptive 3D Workload Signals:** Distinguishes lightweight visual/foliage/color micro-fixes (`low`) from heavy 3D rail/turnout/spline/bridge/voxel geometry (`medium`) and full-district rebuilds (`high`).
 4. **Local-Only Safety Guards:** Forbids tracking `*.rbxl` / `*.rbxlx` in Git and defers Play Solo FPS benchmarking to dedicated QA passes.
 
-## Studio Viewport Tip
+## Studio Viewport & Low-RAM Pass 2 Tips
 
-Roblox Studio pauses 3D frame rendering when minimized (producing blank grey screenshots). Keep Studio **Maximized** (covering it via `Alt+Tab` or moving it maximized to Windows Virtual Desktop 2 keeps rendering alive). After camera teleports across large worlds, wait ~3–4 seconds for Terrain LOD to settle before `screen_capture`.
+- **Viewport Rendering:** Roblox Studio pauses 3D frame rendering when minimized (producing blank grey screenshots). Keep Studio **Maximized** (covering it via `Alt+Tab` or moving it maximized to Windows Virtual Desktop 2 keeps rendering alive). After camera teleports across large worlds, settle `workspace.CurrentCamera` for **10–12 seconds** (`task.wait(1)` loop) so Terrain LOD streams to full detail before `screen_capture` (preventing false-positive coarse-LOD grass/road-cut artifacts).
+- **Low-RAM Pass 2 Binary Audits (16 GB hosts):** Never deserialize two `80+ MB` `.rbxl` files simultaneously in one Lune process (`3–5 GB` RAM spike), and run Pass 1 and Pass 2 **sequentially**. Use `adapters/roblox-studio/rbxl_streaming_audit.py` to cache immutable backups once into `< 30 KB` JSON manifests (`manifest` subcommand) and audit the active `.rbxl` against that manifest (`audit` subcommand, ~4×–7× lower RAM, full `O(1)`-RAM `SmoothGrid` custom-slot scanning, and explicit `geometry_fp` vs `full_fp` color-only separation).
 
 ## Usage
 
@@ -50,4 +51,19 @@ python core/orchestrator.py reviewer \
   --ledger .triad-runs/ledger.jsonl
 ```
 
-For Pass 2 on `.rbxl` places, pair `core/diff_guard.py` with a repo-owned read-only [Lune](https://lune-org.github.io/docs) verifier script (`lune run <your_rbxl_audit.luau> -- <current.rbxl> <backup.rbxl>`) so the Reviewer inspects the script once and executes it in seconds.
+For Pass 2 on `.rbxl` places, pair `core/diff_guard.py` with `adapters/roblox-studio/rbxl_streaming_audit.py` (using cached `< 30 KB` JSON baseline manifests for immutable backups so Pass 2 streams only the active `.rbxl` file):
+
+```bash
+# Cache an immutable backup once (< 30 KB JSON manifest)
+python adapters/roblox-studio/rbxl_streaming_audit.py manifest backups/pre_edit.rbxl \
+  --protected-subtrees Plaza=Workspace.Town.Plaza,Roundabout=Workspace.Town.Roundabout \
+  --out backups/pre_edit.manifest.json
+
+# Audit active .rbxl against the cached manifest (optional --allow-color-only for approved recolors)
+python adapters/roblox-studio/rbxl_streaming_audit.py audit place.rbxl \
+  --baseline backups/pre_edit.manifest.json \
+  --protected-subtrees Plaza=Workspace.Town.Plaza,Roundabout=Workspace.Town.Roundabout \
+  --allow-color-only Plaza
+```
+
+Use [Lune](https://lune-org.github.io/docs) (strictly 1 `.rbxl` per short-lived subprocess) only when Luau-specific inspection is needed beyond the streaming binary audit.

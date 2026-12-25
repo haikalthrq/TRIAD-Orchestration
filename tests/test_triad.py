@@ -1,8 +1,11 @@
 """Comprehensive test suite for TRIAD-Orchestration."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import pathlib
+from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -510,6 +513,177 @@ class TestWebFrontendAdapter(unittest.TestCase):
             self.assertNotIn(".env.example", g_fail["forbidden_tracked_violations"])
             self.assertNotIn("web/.env.example", g_fail["forbidden_tracked_violations"])
             self.assertIn("config/prod/deploy.yml", g_fail["protected_path_violations"])
+
+
+class TestRobloxStreamingAudit(unittest.TestCase):
+    """End-to-end tests for adapters/roblox-studio/rbxl_streaming_audit.py on synthetic binary .rbxl files."""
+
+    @staticmethod
+    def _interleave_u32(vals: list[int]) -> bytes:
+        n = len(vals)
+        out = bytearray(n * 4)
+        for i, v in enumerate(vals):
+            out[i] = (v >> 24) & 0xFF
+            out[n + i] = (v >> 16) & 0xFF
+            out[2 * n + i] = (v >> 8) & 0xFF
+            out[3 * n + i] = v & 0xFF
+        return bytes(out)
+
+    @classmethod
+    def _interleave_refs(cls, refs: list[int]) -> bytes:
+        deltas = []
+        prev = 0
+        for r in refs:
+            d = r - prev
+            prev = r
+            deltas.append(((d << 1) ^ (d >> 31)) & 0xFFFFFFFF)
+        return cls._interleave_u32(deltas)
+
+    @classmethod
+    def _interleave_f32(cls, vals: list[float]) -> bytes:
+        u = []
+        for f in vals:
+            bits = struct.unpack("<I", struct.pack("<f", f))[0]
+            u.append(((bits << 1) | (bits >> 31)) & 0xFFFFFFFF)
+        return cls._interleave_u32(u)
+
+    @staticmethod
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        return ctype + struct.pack("<III", 0, len(payload), 0) + payload
+
+    @classmethod
+    def _build_synthetic_rbxl(
+        cls,
+        *,
+        part_pos: tuple[float, float, float] = (10.0, 5.0, -20.0),
+        part_rgb: tuple[int, int, int] = (86, 85, 83),
+        script_src: str = "return 42",
+        slot42_count: int = 12,
+        include_archive_attr: bool = True,
+    ) -> bytes:
+        import struct as _st
+
+        def s_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return _st.pack("<I", len(b)) + b
+
+        # Instance referents:
+        # 0: Workspace, 1: ServerStorage, 2: Folder(Plaza), 3: Part(RoadPad),
+        # 4: Script(Main), 5: Terrain, 6: Folder(Archive_Test), 7: Part(ArchivedItem)
+        chunks = []
+        inst_defs = [
+            (0, "Workspace", 1, [0]),
+            (1, "ServerStorage", 1, [1]),
+            (2, "Folder", 0, [2, 6]),
+            (3, "Part", 0, [3, 7]),
+            (4, "Script", 0, [4]),
+            (5, "Terrain", 0, [5]),
+        ]
+        for cid, cname, svc, refs in inst_defs:
+            p = _st.pack("<I", cid) + s_str(cname) + bytes([svc]) + _st.pack("<I", len(refs)) + cls._interleave_refs(refs)
+            if svc:
+                p += bytes([1] * len(refs))
+            chunks.append(cls._chunk(b"INST", p))
+
+        def prop_str(cid: int, pname: str, vals: list[bytes]) -> bytes:
+            return cls._chunk(b"PROP", _st.pack("<I", cid) + s_str(pname) + bytes([0x01]) + b"".join(_st.pack("<I", len(v)) + v for v in vals))
+
+        chunks.append(prop_str(0, "Name", [b"Workspace"]))
+        chunks.append(prop_str(1, "Name", [b"ServerStorage"]))
+        chunks.append(prop_str(2, "Name", [b"Plaza", b"Archive_Test"]))
+        chunks.append(prop_str(3, "Name", [b"RoadPad", b"ArchivedItem"]))
+        chunks.append(prop_str(4, "Name", [b"Main"]))
+        chunks.append(prop_str(5, "Name", [b"Terrain"]))
+        chunks.append(prop_str(4, "Source", [script_src.encode("utf-8")]))
+
+        # AttributesSerialize on Part refs [3, 7]
+        if include_archive_attr:
+            k = b"ArchivedFrom"
+            v = b"Workspace.Plaza"
+            attr7 = _st.pack("<II", 1, len(k)) + k + bytes([0x02]) + _st.pack("<I", len(v)) + v
+        else:
+            attr7 = b""
+        chunks.append(prop_str(3, "AttributesSerialize", [b"", attr7]))
+
+        # Part CFrame, size, planar Color3uint8, Anchored
+        cf_body = (
+            bytes([0x02, 0x02])
+            + cls._interleave_f32([part_pos[0], 0.0])
+            + cls._interleave_f32([part_pos[1], 0.0])
+            + cls._interleave_f32([part_pos[2], 0.0])
+        )
+        chunks.append(cls._chunk(b"PROP", _st.pack("<I", 3) + s_str("CFrame") + bytes([0x10]) + cf_body))
+        sz_body = cls._interleave_f32([4.0, 2.0]) + cls._interleave_f32([1.0, 2.0]) + cls._interleave_f32([8.0, 2.0])
+        chunks.append(cls._chunk(b"PROP", _st.pack("<I", 3) + s_str("size") + bytes([0x0E]) + sz_body))
+        col_body = bytes([part_rgb[0], 100, part_rgb[1], 100, part_rgb[2], 100])  # planar R[2], G[2], B[2]
+        chunks.append(cls._chunk(b"PROP", _st.pack("<I", 3) + s_str("Color3uint8") + bytes([0x1A]) + col_body))
+        chunks.append(cls._chunk(b"PROP", _st.pack("<I", 3) + s_str("Anchored") + bytes([0x02, 1, 1])))
+
+        # SmoothGrid with 1 chunk (32768 cells): slot42_count solid cells + 1 shoreline cell + remainder air
+        rem = 32768 - slot42_count - 1
+        sg = bytearray([1, 5]) + bytearray(12)  # header + chunk (0,0,0)
+        if slot42_count > 0:
+            sg += bytes([42 | 128, slot42_count - 1])
+        sg += bytes([2 | 64 | 128, 128, 0, 99])  # shoreline cell (run=0 + water byte=99 -> count=1)
+        while rem > 0:
+            run = min(256, rem)
+            if run == 1:
+                sg += bytes([0])
+            else:
+                sg += bytes([0 | 128, run - 1])
+            rem -= run
+        chunks.append(prop_str(5, "SmoothGrid", [bytes(sg)]))
+
+        # PRNT: 0->-1, 1->-1, 2->0, 3->2, 4->1, 5->0, 6->1, 7->6
+        prnt = bytes([0]) + _st.pack("<I", 8) + cls._interleave_refs([0, 1, 2, 3, 4, 5, 6, 7]) + cls._interleave_refs([-1, -1, 0, 2, 1, 0, 1, 6])
+        chunks.append(cls._chunk(b"PRNT", prnt))
+        chunks.append(b"END\x00" + _st.pack("<III", 0, 0, 0))
+
+        header = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\x00\x00" + _st.pack("<IIQ", 6, 8, 0)
+        return header + b"".join(chunks)
+
+    def test_manifest_and_audit_invariants(self) -> None:
+        mod_path = REPO_ROOT / "adapters" / "roblox-studio" / "rbxl_streaming_audit.py"
+        spec = importlib.util.spec_from_file_location("rbxl_streaming_audit", mod_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        subtrees = mod.parse_subtree_specs("Plaza=Workspace.Plaza")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            f_base = td / "base.rbxl"
+            f_base.write_bytes(self._build_synthetic_rbxl())
+            base_man = mod.extract_manifest(f_base, protected_subtrees=subtrees)
+            self.assertEqual(base_man["smoothgrid"]["chunks"], 1)
+            self.assertEqual(base_man["smoothgrid"]["tracked_slots"]["42"], 12)
+            self.assertEqual(base_man["scripts"]["count"], 1)
+
+            # 1. Color-only recolor -> FAIL unless explicitly permitted
+            f_col = td / "recolor.rbxl"
+            f_col.write_bytes(self._build_synthetic_rbxl(part_rgb=(110, 114, 120)))
+            col_man = mod.extract_manifest(f_col, protected_subtrees=subtrees)
+            rep_strict = mod.compare_manifests(col_man, base_man)
+            self.assertEqual(rep_strict["verdict"], "FAIL")
+            self.assertEqual(rep_strict["protected_subtrees"]["Plaza"]["status"], "COLOR_ONLY_UNAUTHORIZED")
+            rep_allow = mod.compare_manifests(col_man, base_man, allow_color_only={"Plaza"})
+            self.assertEqual(rep_allow["verdict"], "PASS")
+            self.assertEqual(rep_allow["protected_subtrees"]["Plaza"]["status"], "COLOR_ONLY_PERMITTED")
+
+            # 2. Geometry move -> P0 FAIL even with allow_color_only
+            f_move = td / "moved.rbxl"
+            f_move.write_bytes(self._build_synthetic_rbxl(part_pos=(10.5, 5.0, -20.0)))
+            rep_move = mod.compare_manifests(mod.extract_manifest(f_move, protected_subtrees=subtrees), base_man, allow_color_only={"Plaza"})
+            self.assertEqual(rep_move["verdict"], "FAIL")
+            self.assertEqual(rep_move["protected_subtrees"]["Plaza"]["status"], "GEOMETRY_DRIFT")
+
+            # 3. Script edit & custom SmoothGrid slot drop -> P0 FAIL
+            f_bad = td / "bad.rbxl"
+            f_bad.write_bytes(self._build_synthetic_rbxl(script_src="return 99", slot42_count=8))
+            rep_bad = mod.compare_manifests(mod.extract_manifest(f_bad, protected_subtrees=subtrees), base_man)
+            self.assertEqual(rep_bad["verdict"], "FAIL")
+            self.assertTrue(any("scripts changed" in x for x in rep_bad["p0_issues"]))
+            self.assertTrue(any("Terrain slot 42 dropped" in x for x in rep_bad["p0_issues"]))
 
 
 class TestRepoHygiene(unittest.TestCase):
