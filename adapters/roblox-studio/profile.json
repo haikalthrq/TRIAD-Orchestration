@@ -1,0 +1,118 @@
+{
+  "name": "roblox-studio",
+  "description": "Production-verified TRIAD profile for local Roblox Studio (.rbxl) development with single-writer MCP isolation and Lune Pass 2 verification.",
+  "builder": {
+    "default_model": "claude-opus-5-6",
+    "mcp_config": "studio_mcp.example.json",
+    "strict_mcp": true,
+    "no_chrome": true,
+    "disable_slash_commands": true,
+    "allowed_tools": [
+      "Read",
+      "Write",
+      "Edit",
+      "Bash",
+      "Glob",
+      "Grep",
+      "mcp__Roblox_Studio__execute_luau",
+      "mcp__Roblox_Studio__screen_capture",
+      "mcp__Roblox_Studio__save_place",
+      "mcp__Roblox_Studio__get_studio_state",
+      "mcp__Roblox_Studio__list_roblox_studios"
+    ],
+    "disallowed_tools": [
+      "mcp__Roblox_Studio__auto_setup_avatar",
+      "mcp__Roblox_Studio__capture_plugin_gui",
+      "mcp__Roblox_Studio__character_navigation",
+      "mcp__Roblox_Studio__close_place",
+      "mcp__Roblox_Studio__create_skill",
+      "mcp__Roblox_Studio__edit_skill",
+      "mcp__Roblox_Studio__generate_animation",
+      "mcp__Roblox_Studio__generate_animation_from_video",
+      "mcp__Roblox_Studio__generate_avatar",
+      "mcp__Roblox_Studio__generate_material",
+      "mcp__Roblox_Studio__generate_mesh",
+      "mcp__Roblox_Studio__generate_procedural_model",
+      "mcp__Roblox_Studio__generate_scene",
+      "mcp__Roblox_Studio__generate_texture",
+      "mcp__Roblox_Studio__get_best_practices",
+      "mcp__Roblox_Studio__get_console_output",
+      "mcp__Roblox_Studio__get_permissions",
+      "mcp__Roblox_Studio__get_roblox_skill",
+      "mcp__Roblox_Studio__http_get",
+      "mcp__Roblox_Studio__insert_asset",
+      "mcp__Roblox_Studio__inspect_instance",
+      "mcp__Roblox_Studio__list_place",
+      "mcp__Roblox_Studio__list_plugin_actions",
+      "mcp__Roblox_Studio__list_plugin_guis",
+      "mcp__Roblox_Studio__list_roblox_skills",
+      "mcp__Roblox_Studio__multi_edit",
+      "mcp__Roblox_Studio__open_cloud_invoke",
+      "mcp__Roblox_Studio__open_place",
+      "mcp__Roblox_Studio__open_plugin",
+      "mcp__Roblox_Studio__request_permission_change",
+      "mcp__Roblox_Studio__script_grep",
+      "mcp__Roblox_Studio__script_read",
+      "mcp__Roblox_Studio__script_search",
+      "mcp__Roblox_Studio__search_asset",
+      "mcp__Roblox_Studio__search_game_tree",
+      "mcp__Roblox_Studio__segment_mesh",
+      "mcp__Roblox_Studio__start_stop_play",
+      "mcp__Roblox_Studio__store_image",
+      "mcp__Roblox_Studio__subagent",
+      "mcp__Roblox_Studio__submit_feedback",
+      "mcp__Roblox_Studio__upload_image",
+      "mcp__Roblox_Studio__user_keyboard_input",
+      "mcp__Roblox_Studio__user_mouse_input",
+      "mcp__Roblox_Studio__video_capture",
+      "mcp__Roblox_Studio__wait_job_finished"
+    ]
+  },
+  "reviewer": {
+    "default_model": "gpt-6.3-astra",
+    "max_images": 8
+  },
+  "budgets_usd": {
+    "low": 4.0,
+    "medium": 12.0,
+    "high": 20.0
+  },
+  "effort_signals": {
+    "low": [
+      "\\bconifer\\b",
+      "\\btree\\b",
+      "\\bwing wall\\b",
+      "\\bgrass slit\\b",
+      "\\bsidewalk_base\\b",
+      "\\breparent\\b"
+    ],
+    "medium": [
+      "\\bturnout\\b",
+      "\\bsmoothgrid\\b",
+      "\\btunnel bore\\b",
+      "\\btunnel carving\\b",
+      "\\bbridge abutment\\b",
+      "\\bviaduct\\b",
+      "\\broundabout\\b",
+      "\\bballast mound\\b",
+      "\\bswept[- ]track\\b",
+      "\\btrackbed\\b"
+    ],
+    "high": [
+      "\\bfull[- ]world rebuild\\b",
+      "\\bterrain regeneration\\b"
+    ]
+  },
+  "guards": {
+    "forbidden_tracked_globs": [
+      "*.rbxl",
+      "*.rbxlx",
+      "*.env"
+    ],
+    "protected_paths": [],
+    "watch_hashes": []
+  },
+  "verifier": {
+    "command": null
+  }
+}
