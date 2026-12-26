@@ -95,6 +95,7 @@ FRONTEND_DEPS = frozenset(
 
 PYTHON_UI_TOKENS = ("streamlit", "gradio", "nicegui", "reflex", "flet")
 RUST_UI_TOKENS = ("tauri", "egui", "eframe", "bevy", "dioxus", "leptos", "iced", "slint")
+STATIC_WEB_DIR_NAMES = frozenset({"web", "static", "public", "templates", "www", "frontend", "ui", "client"})
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -616,6 +617,63 @@ def _detect_php_or_jvm(repo: pathlib.Path, scan_dirs: list[pathlib.Path]) -> lis
     return found
 
 
+def _detect_static_web(
+    repo: pathlib.Path,
+    scan_dirs: list[pathlib.Path],
+    existing_detections: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Detect zero-build vanilla HTML + CSS/JS web UIs when no package.json web-frontend exists."""
+    if any(d.get("stack") == "web-frontend" for d in existing_detections):
+        return None
+
+    evidence: list[str] = []
+    for d in scan_dirs:
+        if d != repo and d.name.lower() not in STATIC_WEB_DIR_NAMES:
+            continue
+        try:
+            entries = sorted(d.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        html_files = [p for p in entries if p.is_file() and p.suffix.lower() in (".html", ".htm")]
+        if not html_files:
+            continue
+        asset_files = [p for p in entries if p.is_file() and p.suffix.lower() in (".css", ".js", ".mjs")]
+        if not asset_files:
+            for sub in entries:
+                if sub.is_dir() and sub.name not in SKIP_DIRS and not sub.name.startswith("."):
+                    try:
+                        sub_entries = sorted(sub.iterdir(), key=lambda p: p.name.lower())
+                    except OSError:
+                        continue
+                    asset_files.extend(
+                        p for p in sub_entries if p.is_file() and p.suffix.lower() in (".css", ".js", ".mjs")
+                    )
+                    if asset_files:
+                        break
+        if asset_files:
+            evidence.append(_rel(repo, html_files[0]))
+            evidence.append(_rel(repo, asset_files[0]))
+
+    evidence = _dedupe(evidence)
+    if not evidence:
+        return None
+    return {
+        "stack": "web-static",
+        "adapter": None,
+        "visual": True,
+        "evidence": evidence,
+        "commands": [],
+        "forbidden_globs": [],
+        "watch_hashes": [],
+        "effort_signals": {
+            "low": [r"\bcss\b", r"\bcopy\b", r"\bmargin\b", r"\bcontrast\b", r"\bicon\b", r"\btooltip\b", r"\bbadge\b", r"\bhover\b"],
+            "medium": [r"\bresponsive\b", r"\ba11y\b", r"\baccessibility\b", r"\bform validation\b", r"\bchart\b", r"\bmodal\b", r"\btable\b", r"\bpalette\b", r"\btypography\b"],
+            "high": [r"\bdesign system overhaul\b", r"\bvisual redesign\b", r"\bfull[- ]app redesign\b", r"\bfrontend rewrite\b"],
+        },
+        "notes": [],
+    }
+
+
 def _detect_makefile_test(repo: pathlib.Path) -> str | None:
     mk = repo / "Makefile"
     if not mk.is_file():
@@ -655,6 +713,9 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
     if dn:
         detections.append(dn)
     detections.extend(_detect_php_or_jvm(repo, scan_dirs))
+    sw = _detect_static_web(repo, scan_dirs, detections)
+    if sw:
+        detections.append(sw)
 
     stacks = _dedupe([d["stack"] for d in detections])
     adapters = _dedupe([d["adapter"] for d in detections if d.get("adapter")])

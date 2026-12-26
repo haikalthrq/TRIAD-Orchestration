@@ -40,6 +40,7 @@ Mixing visual/UX critique and deep technical/binary audits into one Reviewer cal
 2. **Pass 2 — Technical, Diff & Invariant Audit:**
    - Separate read-only invocation with **zero images**.
    - Inspects and executes the repo's transparent deterministic verifier (`core/diff_guard.py` + optional domain verifier) in seconds, then writes targeted custom probes only for changed areas or anomalies.
+   - **Windows read-only sandbox note:** On Windows, `codex exec -s read-only` blocks `tempfile.TemporaryDirectory()` inside unit tests. If `diff_guard.py --run-verifier` emits a `sandbox_env_hint`, run `diff_guard.py --run-verifier` on the host (or pass `--verifier-tempdir`) while keeping the Reviewer inside `-s read-only` for static & in-memory audits.
 
 ---
 
@@ -59,8 +60,9 @@ Never rely on prose instructions alone to prevent token bloat or accidental tool
 | **Reviewer** *(default: `codex`)* | `--safe-mode`, `--strict-mcp-config`, `--permission-mode plan`, `--permission-prompts none`, `--no-chrome`, `--disable-slash-commands`, `--no-session-persistence` (unless `--no-ephemeral`); Pass 1 blocks `Bash` & writes, reads neutral image paths via `Read` | `--ignore-user-config`, `-c approval_policy="never"`, Windows `unelevated` sandbox, `-s read-only`, `--ephemeral` (unless `--no-ephemeral`); native `-i` images on Pass 1, zero images on Pass 2 | `--input-format stream-json --output-format stream-json`, `--mode plan`, `--sandbox`, `--disable-slash-commands`, `--no-server`, ephemeral `--settings` denying `write_file(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)` (+ `command(*)` on Pass 1); reads neutral image paths via `read_file` |
 
 - **No artificial USD hard caps:** Never pass `--max-budget-usd` that could terminate a Builder session mid-save.
+- **Claude Builder user-hook isolation (`--disable-user-hooks` / `--setting-sources project,local`):** Because `--strict-mcp-config` strips user MCP servers, user-level pre-tool hooks in `~/.claude/settings.json` that redirect tool calls to stripped MCP tools can trigger repeated denials and turn-count bloat. Set `builder.disable_user_hooks: true` (or pass `--disable-user-hooks` / `--setting-sources project,local`) to skip user-level hooks while preserving OAuth auth and repo-level settings.
 - **Session persistence opt-in (`--no-ephemeral`):** Ephemeral mode keeps Reviewer runs strictly isolated and avoids cluttering local session stores. Pass `--no-ephemeral` when you intentionally want session-based local usage trackers to record Codex or Claude Reviewer runs.
-- **Prerequisite for `--engine agy`:** Requires the Antigravity CLI (`agy`) installed and authenticated on `PATH` (or `TRIAD_AGY_EXE` set).
+- **Prerequisite for `--engine agy`:** Requires the Antigravity CLI (`agy`) installed and authenticated on `PATH`, in `~/.gemini/bin/agy(.exe)` / `~/.local/bin/agy(.exe)`, or pointed to by `TRIAD_AGY_EXE`.
 - **Hard image guards on all engines:** Pass 1 enforces `1 <= images <= max_images` (`<= 8` default); Pass 2 forbids images (`0`).
 
 ---
