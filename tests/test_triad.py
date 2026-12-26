@@ -1135,6 +1135,113 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             self.assertFalse(plan_ne["ephemeral"])
             self.assertNotIn("--ephemeral", plan_ne["command"])
 
+    def test_codex_reviewer_high_xhigh_range_and_overrides(self) -> None:
+        # Codex Reviewer defaults to adaptive high <-> xhigh range
+        v_target = orchestrator.classify_effort(
+            "Targeted check on portal wing wall.", role="reviewer-visual", engine="codex"
+        )
+        self.assertEqual(v_target.effort, "high")
+        v_full = orchestrator.classify_effort(
+            "Full visual adversarial diff against reference photos.", role="reviewer-visual", engine="codex"
+        )
+        self.assertEqual(v_full.effort, "xhigh")
+        b_delta = orchestrator.classify_effort(
+            "Delta binary audit via diff_guard.", role="reviewer-binary", engine="codex"
+        )
+        self.assertEqual(b_delta.effort, "high")
+        b_full = orchestrator.classify_effort(
+            "Full-map milestone audit covering all 9 gates and SmoothGrid.", role="reviewer-binary", engine="codex"
+        )
+        self.assertEqual(b_full.effort, "xhigh")
+        b_esc = orchestrator.classify_effort(
+            "Delta binary audit via diff_guard.",
+            role="reviewer-binary",
+            escalated_from="high",
+            engine="codex",
+        )
+        self.assertEqual(b_esc.effort, "xhigh")
+
+        # Claude Reviewer keeps standard low/medium/high unless profile sets effort_range
+        c_delta = orchestrator.classify_effort(
+            "Delta binary audit via diff_guard.", role="reviewer-binary", engine="claude"
+        )
+        self.assertEqual(c_delta.effort, "low")
+
+        # Profile effort_range / effort_ranges custom override
+        custom_prof = {"reviewer": {"effort_ranges": {"codex": ["medium", "high"], "claude": ["medium", "xhigh"]}}}
+        self.assertEqual(
+            orchestrator.classify_effort("Targeted check.", role="reviewer-visual", profile=custom_prof, engine="codex").effort,
+            "medium",
+        )
+        self.assertEqual(
+            orchestrator.classify_effort("Full visual adversarial diff.", role="reviewer-visual", profile=custom_prof, engine="codex").effort,
+            "high",
+        )
+        self.assertEqual(
+            orchestrator.classify_effort("Full visual adversarial diff.", role="reviewer-visual", profile=custom_prof, engine="claude").effort,
+            "high",
+        )
+        self.assertEqual(
+            orchestrator.classify_effort("Disputed P0 redesign from scratch.", role="reviewer-visual", profile=custom_prof, engine="claude").effort,
+            "xhigh",
+        )
+
+        # CLI dry-run verifies codex reviewer picks high/xhigh automatically and --effort xhigh works explicitly
+        prof_path = REPO_ROOT / "examples/generic-code-repo/profile.json"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            b_micro = tdp / "micro.md"
+            b_micro.write_text("Delta check on header spacing.", encoding="utf-8")
+            b_full_p = tdp / "full.md"
+            b_full_p.write_text("Full visual adversarial diff against reference photos.", encoding="utf-8")
+            out_dir = tdp / "runs"
+
+            p_hi = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--prompt", str(b_micro), "--out-dir", str(out_dir),
+                    "--pass", "visual", "--images", "v1.jpg",
+                    "--profile", str(prof_path), "--engine", "codex", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_hi = json.loads(p_hi.stdout)
+            self.assertEqual(plan_hi["effort"], "high")
+            self.assertEqual(plan_hi["effort_range"], ["high", "xhigh"])
+            self.assertEqual(plan_hi["command"][plan_hi["command"].index("--effort") + 1], "high")
+
+            p_xhi = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--prompt", str(b_full_p), "--out-dir", str(out_dir),
+                    "--pass", "visual", "--images", "v1.jpg",
+                    "--profile", str(prof_path), "--engine", "codex", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_xhi = json.loads(p_xhi.stdout)
+            self.assertEqual(plan_xhi["effort"], "xhigh")
+            self.assertEqual(plan_xhi["command"][plan_xhi["command"].index("--effort") + 1], "xhigh")
+
+            p_cls = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "classify", "--prompt", str(b_full_p), "--role", "reviewer-visual", "--engine", "codex",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            self.assertEqual(json.loads(p_cls.stdout)["effort"], "xhigh")
+
+            p_b_xhi = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(b_micro), "--out-dir", str(out_dir),
+                    "--profile", str(prof_path), "--effort", "xhigh", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            self.assertEqual(json.loads(p_b_xhi.stdout)["effort"], "xhigh")
+
 
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:

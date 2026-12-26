@@ -79,11 +79,84 @@ DEFAULT_LOW_PATTERNS = [
 
 SUPPORTED_ENGINES = ("claude", "codex", "agy")
 
+EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+
 DEFAULT_ENGINE_MODELS = {
     "claude": "claude-opus-5-6",
     "codex": "gpt-6.3-astra",
     "agy": "gemini-4-neon-high",
 }
+
+# Codex Reviewer runs ~11x cheaper per token than flagship Builder after --ignore-user-config,
+# so adaptive Codex reviews default to high (targeted) <-> xhigh (full/milestone/P0) for sharper QA.
+DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES: dict[str, tuple[str, str]] = {
+    "codex": ("high", "xhigh"),
+}
+
+
+def resolve_effort_range(
+    role: str,
+    profile: dict[str, Any] | None = None,
+    engine: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve optional [min_effort, max_effort] range for a role/engine."""
+    prof = profile or {}
+    is_reviewer = role.startswith("reviewer")
+    section = prof.get("reviewer" if is_reviewer else "builder", {})
+
+    raw: Any = None
+    if engine and isinstance(section.get("effort_ranges"), dict) and engine in section["effort_ranges"]:
+        raw = section["effort_ranges"][engine]
+    elif "effort_range" in section and section["effort_range"] is not None:
+        raw = section["effort_range"]
+    elif is_reviewer and engine in DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES:
+        return DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES[engine]
+
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError(f"Invalid effort_range {raw!r}: expected 2-item [min, max] from {EFFORT_ORDER}")
+    lo, hi = str(raw[0]).strip().lower(), str(raw[1]).strip().lower()
+    if lo not in EFFORT_ORDER or hi not in EFFORT_ORDER or EFFORT_ORDER.index(lo) > EFFORT_ORDER.index(hi):
+        raise ValueError(f"Invalid effort_range [{lo}, {hi}]: must follow order {EFFORT_ORDER}")
+    return (lo, hi)
+
+
+def _apply_effort_range(
+    base_effort: str,
+    escalated_from: str,
+    effort_range: tuple[str, str] | None,
+) -> tuple[str, str]:
+    """Map canonical low/medium/high workload and optional escalation onto an effort range."""
+    base_rank = {"low": 0, "medium": 1, "high": 2}[base_effort]
+    if effort_range is None:
+        idx = base_rank
+        note = ""
+        if escalated_from in EFFORT_ORDER:
+            esc_idx = min(len(EFFORT_ORDER) - 1, EFFORT_ORDER.index(escalated_from) + 1)
+            if esc_idx > idx:
+                idx = esc_idx
+                note = f"escalated from {escalated_from}"
+        return EFFORT_ORDER[idx], note
+
+    lo_i = EFFORT_ORDER.index(effort_range[0])
+    hi_i = EFFORT_ORDER.index(effort_range[1])
+    span = EFFORT_ORDER[lo_i : hi_i + 1]
+    if len(span) == 1:
+        mapped = span[0]
+    elif len(span) == 2:
+        mapped = span[0] if base_rank == 0 else span[1]
+    else:
+        mapped = span[min(base_rank, len(span) - 1)]
+
+    idx = EFFORT_ORDER.index(mapped)
+    note = f"mapped to range {effort_range[0]}..{effort_range[1]}"
+    if escalated_from in EFFORT_ORDER:
+        esc_idx = min(hi_i, EFFORT_ORDER.index(escalated_from) + 1)
+        if esc_idx > idx:
+            idx = esc_idx
+            note = f"escalated from {escalated_from} within {effort_range[0]}..{effort_range[1]}"
+    return EFFORT_ORDER[idx], note
 
 
 def resolve_engine_model(
@@ -196,8 +269,9 @@ def classify_effort(
     role: str = "builder",
     escalated_from: str = "",
     profile: dict[str, Any] | None = None,
+    engine: str | None = None,
 ) -> EffortDecision:
-    """Deterministically classify task workload into low / medium / high."""
+    """Deterministically classify task workload into low / medium / high / xhigh."""
     prof = profile or {}
     signals_cfg = prof.get("effort_signals", {})
 
@@ -249,16 +323,13 @@ def classify_effort(
             if low_hits:
                 reason = f"visual/cosmetic/micro-fix signals ({', '.join(low_hits[:4])})"
 
-    # Escalation ladder: low -> medium -> high
-    if escalated_from == "low" and effort == "low":
-        effort = "medium"
-        reason = f"escalated from low ({reason})"
-    elif escalated_from == "medium" and effort != "high":
-        effort = "high"
-        reason = f"escalated from medium ({reason})"
+    effort_range = resolve_effort_range(role=role, profile=prof, engine=engine)
+    final_effort, range_note = _apply_effort_range(effort, escalated_from, effort_range)
+    if range_note:
+        reason = f"{range_note} ({reason})"
 
     return EffortDecision(
-        effort=effort,
+        effort=final_effort,
         reason=reason,
         mixed_warning=mixed_warning,
         signals={"high": len(high_hits), "medium": len(med_hits), "low": len(low_hits)},
@@ -712,7 +783,13 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         reason = "explicit --effort override"
         mixed = False
     elif args.tier == "auto":
-        dec = classify_effort(prompt_text, role="builder", escalated_from=args.escalated_from, profile=prof)
+        dec = classify_effort(
+            prompt_text,
+            role="builder",
+            escalated_from=args.escalated_from,
+            profile=prof,
+            engine=engine,
+        )
         effort, reason, mixed = dec.effort, dec.reason, dec.mixed_warning
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
@@ -917,11 +994,18 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     max_images = int(rcfg.get("max_images", 8))
 
     role_key = f"reviewer-{args.pass_kind}"
+    active_range = resolve_effort_range(role=role_key, profile=prof, engine=engine)
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
     elif args.tier == "auto":
-        dec = classify_effort(prompt_text, role=role_key, escalated_from=args.escalated_from, profile=prof)
+        dec = classify_effort(
+            prompt_text,
+            role=role_key,
+            escalated_from=args.escalated_from,
+            profile=prof,
+            engine=engine,
+        )
         effort, reason = dec.effort, dec.reason
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
@@ -996,6 +1080,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         "pass": args.pass_kind,
         "tier": args.tier,
         "effort": effort,
+        "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
         **plan_extra,
         "image_count": len(args.images or []),
@@ -1123,7 +1208,13 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
 def _cmd_classify(args: argparse.Namespace) -> int:
     prof, _, _ = resolve_profile(args.profile, args.workdir)
     text = pathlib.Path(args.prompt).read_text(encoding="utf-8")
-    dec = classify_effort(text, role=args.role, escalated_from=args.escalated_from, profile=prof)
+    dec = classify_effort(
+        text,
+        role=args.role,
+        escalated_from=args.escalated_from,
+        profile=prof,
+        engine=args.engine,
+    )
     print(json.dumps(dataclasses.asdict(dec), indent=2))
     return 0
 
@@ -1178,8 +1269,8 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Builder (claude, codex, agy)")
     pb.add_argument("--model", default=None)
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
-    pb.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
-    pb.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
+    pb.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
+    pb.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
     pb.add_argument("--mcp-config", default=None)
     pb.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
     pb.add_argument("--run-name", default="builder")
@@ -1196,8 +1287,8 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Reviewer (codex, claude, agy)")
     pr.add_argument("--model", default=None)
     pr.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
-    pr.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
-    pr.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
+    pr.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
+    pr.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
     pr.add_argument("--images", nargs="*", default=[])
     pr.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
     pr.add_argument("--run-name", default="reviewer")
@@ -1208,7 +1299,8 @@ def main(argv: list[str] | None = None) -> int:
     pc = sub.add_parser("classify", help="Deterministically classify a brief's adaptive effort tier")
     pc.add_argument("--prompt", required=True)
     pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary"], default="builder")
-    pc.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
+    pc.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="Optional engine to apply engine-specific effort range (e.g. codex -> high..xhigh)")
+    pc.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
     pc.add_argument("--workdir", default=".")
     pc.add_argument("--profile", default=None, help="Path to profile.json, 'auto', or omit to use <workdir>/.triad/profile.json")
     pc.set_defaults(func=_cmd_classify)

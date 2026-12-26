@@ -21,6 +21,12 @@
   "reviewer": {
     "engine": "codex",
     "default_model": "gpt-6.3-astra",
+    "effort_ranges": {
+      "codex": [
+        "high",
+        "xhigh"
+      ]
+    },
     "max_images": 6
   },
   "effort_signals": {

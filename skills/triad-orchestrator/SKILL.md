@@ -27,7 +27,7 @@ Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude C
    - Run `python core/make_contact_sheet.py --inputs ... --out-dir ... --max-width 1280` (use `1024` for narrow micro-fixes).
    - Inspect `contact_sheet.jpg` in **1 single read turn** rather than reading N individual images sequentially.
 5. **Run Isolated 2-Pass Independent Review via `core/orchestrator.py reviewer --tier auto` (`--engine codex | claude | agy`):**
-   - Defaults to `codex` (`--ignore-user-config`, `-s read-only --ephemeral`, Windows `unelevated` sandbox); also supports `claude` (`--safe-mode --permission-mode plan --permission-prompts none`) and `agy` (`--mode plan --sandbox --settings <deny-json>`). Pass `--no-ephemeral` only when local session-based telemetry tools need persisted Reviewer session files.
+   - Defaults to `codex` (`--ignore-user-config`, `-s read-only --ephemeral`, Windows `unelevated` sandbox, adaptive **`high` ↔ `xhigh`** effort range); also supports `claude` (`--safe-mode --permission-mode plan --permission-prompts none`) and `agy` (`--mode plan --sandbox --settings <deny-json>`). Pass `--no-ephemeral` only when local session-based telemetry tools need persisted Reviewer session files.
    - **Pass 1 (`--pass visual`, if visual):** Max 4–8 neutral-labeled captures, zero builder self-reports or technical checklists. (`codex` uses `-i`; `claude` and `agy` inspect explicit neutral paths via their read tool.)
    - **Pass 2 (`--pass binary`):** Zero images; Reviewer inspects & runs `core/diff_guard.py` (plus any repo-owned domain verifier) and adds targeted checks only for changed zones.
 6. **Unfiltered Relay, Session Hygiene & Anti-Loop Cap (Rules 3 & 5):**

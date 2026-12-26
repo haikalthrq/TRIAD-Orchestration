@@ -1,8 +1,16 @@
 # TRIAD-Orchestration
 
-A **model-agnostic, anti-bias, usage-optimized Tri-Agent orchestration framework** for running an **Orchestrator + Autonomous Builder CLI + Isolated Independent Reviewer CLI** across software, 3D, and multi-file engineering repositories.
+[![CI](https://github.com/haikalthrq/TRIAD-Orchestration/actions/workflows/ci.yml/badge.svg)](https://github.com/haikalthrq/TRIAD-Orchestration/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Zero Core Dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)
+![Engines](https://img.shields.io/badge/engines-claude%20%7C%20codex%20%7C%20agy-purple)
 
-Built from real production multi-agent runs where unchecked 250-turn sessions, leaked MCP tool schemas, and Stop hooks inflated costs 5–10× while biased prompts muted reviewer critique.
+A **model-agnostic, engine-swappable, anti-bias Tri-Agent orchestration framework** for running an **Orchestrator + Autonomous Builder CLI + Isolated Independent Reviewer CLI** across software, 3D, and multi-file engineering repositories.
+
+Built from real multi-day production runs (`5,535` logged turns across 3 CLI engines) where unchecked 250-turn sessions, leaked MCP tool schemas, Stop hooks, and bloated `350k+`-token orchestrator threads inflated usage 3–10× while biased prompts muted reviewer critique.
+
+> **Headline Verified Results (Real Production Telemetry, Zero Synthetic Benchmarks):**
+> **`-92%`** Builder API-equivalent cost · **`-78%` / `-73%`** Reviewer Pass 1 & Pass 2 tokens · **`2.5×`** Orchestrator daily quota offload vs solo · **`86.5%`** of Orchestrator spend traced to `>200k` context threads → fixed by Rule 5 Session Hygiene
 
 ---
 
@@ -25,16 +33,26 @@ flowchart LR
 
 ---
 
-## Verified Production Savings
+## Verified Production Telemetry & Economics
 
-Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/codebase repository (same model family, zero reduction in final deliverable quality):
+All figures below come directly from real local CLI logs and 7-day plan-equivalent usage telemetry (`5,535` turns across 3 CLI engines on an 84 MB 3D/codebase repository — same model families, zero reduction in deliverable quality, `$0.00` direct API billed under flat subscription plans).
+
+### 1. Before vs. After TRIAD (Single-Cycle Isolation & Tool Trimming)
 
 | Role | Before TRIAD Optimization | With TRIAD Optimization | Measured Delta |
 | :--- | :--- | :--- | :--- |
-| **Builder (Claude CLI)** | `$15.45–$20.95` (`228–281` turns, `116` slash cmds + `84` skills loaded per turn) | **`$1.29`** (`34` turns, `0` slash cmds, `0` skills, `45` unused MCP tools stripped) | **`-92%` cost** |
-| **Reviewer Pass 1 (Visual)** | `40,530` tokens (`3m 09s`, `4` Stop hooks, `4` MCP calls) | **`8,815` tokens** (`25.7s`, `0` Stop hooks, `0` MCP calls via `--ignore-user-config`) | **`-78%` tokens** |
-| **Reviewer Pass 2 (Technical)** | `108,691` tokens (`14m 02s`, rewrote binary parser from scratch every `--ephemeral` run) | **`29,281` tokens** (`8m 10s`, transparent repo verifier + delta checks, `0` hooks/MCPs) | **`-73%` tokens** |
-| **Orchestrator Inspection** | `2.45 MB` raw captures & ~16 sequential read turns | **`336 KB` (`-86%`)** resized JPEGs + **1 labeled contact sheet (`1` read turn)** | **`~85%` fewer turns** |
+| **Builder (Claude CLI)** | `$15.45–$20.95` single pass (`$60–$79` window; `228–281` turns, `116` slash cmds + `84` skills loaded per turn) | **`$1.29`** single pass (`$4.56` window; `34` turns, `0` slash cmds, `0` skills, `45` unused MCP tools stripped) | **`-92%` cost** |
+| **Reviewer Pass 1 (Visual)** | `40,530` tokens (`3m 09s`, `4` Stop hooks, `4` MCP calls) | **`8,815` tokens** (`25.7s`, `0` Stop hooks, `0` MCP calls via `--ignore-user-config`) | **`-78%` tokens / `-86%` time** |
+| **Reviewer Pass 2 (Technical)** | `108,691` tokens (`14m 02s`, rewrote binary parser from scratch every `--ephemeral` run) | **`29,281` tokens** (`8m 10s`, transparent repo verifier + delta checks, `0` hooks/MCPs) | **`-73%` tokens / `-42%` time** |
+| **Orchestrator Cycle Load** | `39–45` turns, `2.45 MB` raw captures (`9–10` sequential image reads) | **`25` turns**, **`336 KB` (`-86%`)** resized JPEGs + **1 labeled contact sheet (`1` read turn)** | **`-36%` to `-44%` turns / `-89%` image reads** |
+
+### 2. 7-Day Multi-Agent Telemetry Insights (`5,535` Real Turns)
+
+| Finding | Real Production Measurement | Architectural Takeaway in TRIAD |
+| :--- | :--- | :--- |
+| **Subscription Quota Offload (Solo vs. TRIAD)** | Running the Orchestrator solo burned **`438` turns / `144.8M` tokens in 1 day**. Offloading execution to Builder + Reviewer dropped Orchestrator load to **`194` turns / `57.9M` tokens/day** avg while Builder absorbed **`2,422` turns (`436.8M` tokens)** on a separate quota pool. | Splits 5-hour burst & weekly subscription limits across **3 independent quota pools** (`2.3×` fewer turns / `2.5×` fewer tokens on Orchestrator). |
+| **The `86.5%` Context-Depth Cliff** | Across `2,717` Orchestrator turns (`821.5M` tokens), **`86.5%` of total spend** occurred above `200k` tokens/turn (`3.2×` higher cost/turn at `350k–500k` vs `<100k`). Just **`6.5%` of turns** (`176` cache-miss turns with `>=50k` uncached input) accounted for **`33.2%` of total spend**. | **Honesty note:** cutting turns `-44%` inside a bloated `352k`-token thread leaves raw Orchestrator USD nearly flat (`$2.70 → $2.78`). Pair TRIAD with **Rule 5 Session Hygiene** (`/compact` or fresh handoff `<150k–200k` tokens/turn) to capture the full `~45%+` Orchestrator savings. |
+| **Asymmetric Reviewer Leverage (`high` ↔ `xhigh`)** | Effective Reviewer unit cost (`~$0.30 / 1M` tokens) measured **`~11×` cheaper per token** than flagship Builder (`~$3.36 / 1M` tokens). | Once `--ignore-user-config` removes `73%–78%` bloat, Codex Reviewer defaults to adaptive **`high` ↔ `xhigh`** (`effort_ranges.codex`) — catching subtle defects for pennies per audit instead of paying for expensive Builder rework loops. |
 
 ---
 
@@ -43,7 +61,7 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 - **Zero-Token Adaptive Repo Bootstrap (`core/auto_profile.py` & `triad init`):** Point `python core/orchestrator.py init --repo /path/to/any-project` (or pass `--profile auto`) at any repository — even stacks without a dedicated adapter or multi-stack monorepos (Python, Rust, Go, Node/TS, Flutter/Dart, Unity/.NET, PHP, JVM, or custom). Inspects real files on disk to synthesize `.triad/profile.json` with verified `verifier.command`s, stack-specific forbidden globs & watched hashes, `visual_pass_applicable`, and tailored effort signals — never guessing scripts that do not exist.
 - **Full Multi-Engine Role-Swapping (`--engine claude | codex | agy`):** Run **any** host agent (Antigravity, Claude Code, or Codex) as Orchestrator and freely assign `claude`, `codex`, or `agy` (Antigravity CLI) as Builder **or** Reviewer — with mechanically enforced isolation across all 6 `(role, engine)` pairs, engine-aware default model resolution, and optional `--no-ephemeral` when you want local session-based trackers to record Reviewer/Codex sessions.
 - **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code, Codex, or Antigravity model (`--model`), enforcing isolation flags mechanically instead of relying on prose reminders.
-- **Deterministic Adaptive Effort (`--tier auto`):** Zero-token local classifier chooses `low`, `medium`, or `high` from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Emits `MIXED_SCOPE_WARNING` when a single brief mixes cosmetic and heavy engineering tasks, and supports explicit escalation (`--escalated-from low|medium`).
+- **Deterministic Adaptive Effort (`--tier auto`, `low | medium | high | xhigh`):** Zero-token local classifier chooses effort from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Supports per-role/per-engine `effort_range` / `effort_ranges` (defaulting Codex Reviewer to **`high` ↔ `xhigh`** for sharper QA at low token cost), emits `MIXED_SCOPE_WARNING` on mixed briefs, and supports explicit escalation (`--escalated-from low|medium|high`).
 - **Physical Reviewer Isolation:** Passes `--ignore-user-config` + `-s read-only --ephemeral` (Codex), `--safe-mode --permission-mode plan --permission-prompts none` (Claude), or `--mode plan --sandbox --settings <deny-json>` (Antigravity CLI) so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
 - **1-Turn Visual Contact Sheets (`core/make_contact_sheet.py`):** Resizes captures to `1024–1280px` JPEG for Reviewer Pass 1 and composes one labeled grid image for the Orchestrator.
 - **Universal Pass 2 Verifier (`core/diff_guard.py`):** Transparent read-only check for Git HEAD/status hygiene, forbidden tracked file globs, protected-path diffs, file SHA-256 manifests, and optional project verifier commands.

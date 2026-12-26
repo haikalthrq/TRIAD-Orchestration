@@ -70,10 +70,9 @@ Never rely on prose instructions alone to prevent token bloat or accidental tool
 LLM CLI cost scales **quadratically `O(N²)`** with session length when screenshots and long tool outputs accumulate across 200+ turns.
 
 1. **Short Scoped Sessions:** Limit each Builder session to `<= 2–3` focused targets (~20–60 turns). Split mixed cosmetic + heavy engineering scopes into separate fresh-context sessions.
-2. **Adaptive Effort (`--tier auto`) + Escalation Ladder:**
-   - `low`: cosmetic polish, colors, spacing, foliage, copy, micro-fixes, delta reviews.
-   - `medium`: heavy 3D/math/geometry, refactors, migrations, concurrency, full visual/technical milestones.
-   - `high`: full-system/district redesigns from scratch OR explicit escalation (`--escalated-from medium`) after a `medium` pass stalls on a real P0 blocker. Never start at `high` by default.
+2. **Adaptive Effort (`--tier auto`, `low | medium | high | xhigh`) + Escalation Ladder:**
+   - **Builder defaults (`low` / `medium` / `high`):** `low` for cosmetic polish, copy, spacing, micro-fixes; `medium` for heavy 3D/math/geometry, refactors, migrations, concurrency; `high` for full-system redesigns from scratch OR explicit escalation (`--escalated-from medium`). Explicit `--effort xhigh` is supported when needed.
+   - **Reviewer adaptive range (`effort_range` / `effort_ranges`):** Because an isolated Codex Reviewer (`--ignore-user-config`) costs roughly an order of magnitude less per token than a flagship Builder, `core/orchestrator.py` defaults Codex Reviewer to **`high` ↔ `xhigh`** (`high` for targeted micro-fix/delta audits, `xhigh` for full visual reference diffs, milestone Pass 2 audits, or P0 disputes) while letting any profile customize `effort_range` or `effort_ranges[engine]`.
 3. **Zero-Taste Mechanical Offload:** Execute deterministic mechanical housekeeping (backups, hash checks, reparenting, single numeric offsets, renaming) directly in Orchestrator scripts (`$0` Builder quota).
 4. **1-Turn Contact Sheets:** Orchestrator verifies capture framing via 1 `contact_sheet.jpg` read instead of reading N individual screenshots sequentially.
 5. **Anti-Ping-Pong Escalation:** Cap visual critic iterations at 1–2 passes; once structural defects are closed and only subjective taste remains, escalate directly to the human Owner.

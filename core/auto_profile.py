@@ -674,6 +674,7 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
     reviewer_cfg: dict[str, Any] = {
         "engine": "codex",
         "default_model": "gpt-6.3-astra",
+        "effort_ranges": {"codex": ["high", "xhigh"]},
         "max_images": 6,
     }
     if matched_adapter:
@@ -688,6 +689,7 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
             reviewer_cfg = dict(rbx_adapter.get("reviewer", reviewer_cfg))
     builder_cfg.setdefault("engine", "claude")
     reviewer_cfg.setdefault("engine", "codex")
+    reviewer_cfg.setdefault("effort_ranges", {"codex": ["high", "xhigh"]})
 
     all_evidence = _dedupe([e for d in detections for e in d["evidence"]])
     all_cmds = _dedupe([c for d in detections for c in d["commands"]])

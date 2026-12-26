@@ -57,6 +57,9 @@ adapters/<adapter-name>/
       "claude": "claude-opus-5-6",
       "agy": "gemini-4-neon-high"
     },
+    "effort_ranges": {
+      "codex": ["high", "xhigh"]
+    },
     "max_images": 6,
     "ephemeral": true
   },
