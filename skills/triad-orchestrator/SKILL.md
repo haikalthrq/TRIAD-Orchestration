@@ -7,13 +7,14 @@ description: "Orchestrate an autonomous Builder CLI and isolated Independent Rev
 
 Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude Code, Codex, OMP, or any host agent) coordinating a separate **Builder CLI** and **Independent Reviewer CLI** (`--engine claude | codex | agy | omp`) on any repository.
 
-> **CLI invocation from any repository:** Prefer the global `triad` command (`triad init`, `triad builder`, `triad reviewer`, `triad diff-guard`, `triad contact-sheet`) if installed on `PATH`; otherwise invoke `python "$TRIAD_HOME/core/orchestrator.py"` (or `python core/orchestrator.py` inside the TRIAD repo itself).
+> **CLI invocation from any repository:** Install once with `python core/install_global.py` (verify with `triad doctor`), then invoke `triad init`, `triad builder`, `triad reviewer`, `triad diff-guard`, `triad contact-sheet`, and `triad ledger` directly from any repo; otherwise run `python "$TRIAD_HOME/core/orchestrator.py"` (or `python core/orchestrator.py` inside the TRIAD repo itself).
 
 ## Workflow (Follow Strictly)
 
-0. **Adaptive Repo Bootstrap (Zero-Token, Any Stack):**
-   - If the target repository has no `.triad/profile.json` and no explicit adapter passed, run `triad init --repo <repo>` (or `--stdout` / `--profile auto` for read-only discovery; detects multi-stack repos and zero-build vanilla `web-static` dashboards too).
-   - Inspect `workflow.visual_pass_applicable` and `verifier.command` from the generated profile: skip browser/screenshot Pass 1 when the repo has no visual/UI surface (or when UI files were untouched), and run Pass 2 technical verification only.
+0. **Adaptive Repo Bootstrap & Profile Resolution (Zero-Token, Any Stack):**
+   - Profile resolution is automatic when `--profile` is omitted: `$TRIAD_PROFILE` → unique repo-local `.runtime/triad*.profile.json` → repo `.triad/profile.json` → `~/.config/triad/default.profile.json` → core defaults (walking up to the Git root when invoked from nested subdirectories).
+   - Run `triad init --repo <repo>` (or `--stdout` / `--profile auto` for read-only discovery; detects multi-stack repos and zero-build vanilla `web-static` dashboards too) whenever a repo needs stack-specific verifier/guard discovery.
+   - Inspect `workflow.visual_pass_applicable` and `verifier.command` from the active/discovered profile: skip browser/screenshot Pass 1 when the repo has no visual/UI surface (or when UI files were untouched), and run Pass 2 technical verification only.
 1. **Backup & Read-Only Discovery (Factual Context Index):**
    - Create a local checkpoint/backup if modifying binary or non-Git artifacts.
    - Run **1 fast read-only discovery command** to collect raw paths, counts, or existing symbols.

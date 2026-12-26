@@ -92,6 +92,7 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 - **1-Turn Visual Contact Sheets (`core/make_contact_sheet.py`):** Resizes captures to `1024–1280px` JPEG for Reviewer Pass 1 and composes one labeled grid image for the Orchestrator.
 - **Universal Pass 2 Verifier (`core/diff_guard.py`):** Transparent read-only check for Git HEAD/status hygiene, forbidden tracked file globs, protected-path diffs, file SHA-256 manifests, and optional project verifier commands.
 - **JSONL Usage Ledger (`core/orchestrator.py ledger`):** Automatically tracks `model`, `effort`, `turns`, `tokens`, `cost_usd`, `stop_hooks`, and `duration_sec` across every run.
+- **Global Cross-Platform CLI & Installer (`core/install_global.py` & `triad doctor`):** Install physical (non-symlink) copies of `skills/triad-orchestrator/` across Antigravity, Claude Code, Codex, and `.agents/skills`, generate a `triad` / `triad.cmd` CLI shim on `PATH`, and initialize `~/.config/triad/default.profile.json` without overwriting existing user profiles. Omitting `--profile` automatically resolves `$TRIAD_PROFILE` → repo `.runtime/triad*.profile.json` → repo `.triad/profile.json` → `~/.config/triad/default.profile.json` → core defaults, and `triad diff-guard` / `triad contact-sheet` / `triad doctor` work from any repository.
 - **Portable Agent Skill (`skills/triad-orchestrator/SKILL.md`):** Drop directly into Antigravity, Claude Code, Codex, or Cursor workspaces.
 
 ---
@@ -102,21 +103,32 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 - Python 3.10+ (standard library for core; `pip install pillow` for `make_contact_sheet.py`)
 - Optional CLIs for live agent execution: [Claude Code CLI](https://docs.anthropic.com) (`claude`), [Codex CLI](https://github.com/openai/codex) (`codex`), Antigravity CLI (`agy`, authenticated and on `PATH` for `--engine agy`), and/or Oh-My-Pi CLI (`omp`, on `PATH` or `TRIAD_OMP_EXE` for `--engine omp`; Windows `antigravity-cli/*` models require `nc` on `PATH`)
 
-### 0. Auto-bootstrap ANY repository (`$0` tokens, no adapter required)
+### 0. Install globally once (use `triad` across all repositories)
+```bash
+# Preview first (no writes), then apply physical skill copies + `triad` CLI shim + default profile
+python core/install_global.py --dry-run
+python core/install_global.py
+
+# Verify installed skills, CLI shims, available engines, and active profile resolution
+triad doctor
+```
+Pass `--with-rules` if you also want the installer to append a concise `# TRIAD orchestration` section to your global agent instruction files (idempotent, preserves line endings). Once installed, run `triad init`, `triad builder`, `triad reviewer`, `triad diff-guard`, `triad contact-sheet`, and `triad ledger` from any repo without repeating absolute paths.
+
+### 1. Auto-bootstrap ANY repository (`$0` tokens, no adapter required)
 ```bash
 # Generates <repo>/.triad/profile.json from real files on disk (or pass --stdout to preview)
-python core/orchestrator.py init --repo /path/to/any-project
+triad init --repo /path/to/any-project
 ```
-Once `.triad/profile.json` exists, `builder`, `reviewer`, `classify`, and `diff_guard.py` auto-load it automatically (or pass `--profile auto` for in-memory on-the-fly discovery without writing any file).
+Once `.runtime/triad*.profile.json` or `.triad/profile.json` exists, `builder`, `reviewer`, `classify`, and `diff-guard` auto-load it automatically, falling back to `~/.config/triad/default.profile.json` when absent (or pass `--profile auto` for in-memory on-the-fly discovery without writing any file).
 
-### 1. Classify a brief's adaptive effort (`$0`, local)
+### 2. Classify a brief's adaptive effort (`$0`, local)
 ```bash
 python core/orchestrator.py classify \
   --prompt templates/builder_brief.md \
   --profile examples/generic-code-repo/profile.json
 ```
 
-### 2. Dry-run Builder & Reviewer commands (any model)
+### 3. Dry-run Builder & Reviewer commands (any model)
 ```bash
 # Builder (default: Claude CLI — swap with --engine codex or --engine agy)
 python core/orchestrator.py builder \
@@ -149,7 +161,7 @@ python core/orchestrator.py reviewer \
   --profile auto --engine claude --tier auto --dry-run
 ```
 
-### 3. Run universal Pass 2 Git/protected-path/hash verification
+### 4. Run universal Pass 2 Git/protected-path/hash verification
 ```bash
 python core/diff_guard.py \
   --repo /path/to/your/repo \
@@ -157,7 +169,7 @@ python core/diff_guard.py \
   --run-verifier
 ```
 
-### 4. Build resized neutral views + 1-turn Orchestrator contact sheet
+### 5. Build resized neutral views + 1-turn Orchestrator contact sheet
 ```bash
 python core/make_contact_sheet.py \
   --inputs raw_1.png=view_01.jpg raw_2.png=view_02.jpg \
@@ -165,7 +177,7 @@ python core/make_contact_sheet.py \
   --max-width 1280 --cols 4
 ```
 
-### 5. Run the test suite
+### 6. Run the test suite
 ```bash
 python -m unittest discover -s tests -v
 ```
@@ -176,7 +188,7 @@ python -m unittest discover -s tests -v
 
 | Path | Status | Purpose |
 | :--- | :--- | :--- |
-| `core/` | Tested | Cross-platform Python engine, zero-token `auto_profile.py` (`init`), contact-sheet tool, `diff_guard.py`, Windows PS1 shim |
+| `core/` | Tested | Cross-platform Python engine, zero-token `auto_profile.py` (`init`), global installer (`install_global.py`), contact-sheet tool, `diff_guard.py`, Windows PS1 shim |
 | `docs/` | Canonical | `PROTOCOL.md` (5 rules), `ADAPTER-GUIDE.md`, and Light/Dark telemetry SVGs under `docs/assets/` |
 | `scripts/` | Tested | Deterministic stdlib `generate_charts.py` reproducing all `docs/assets/*.svg` charts |
 | `templates/` | Ready | Declarative profile schema + Rule 1/Rule 2 brief & review templates |

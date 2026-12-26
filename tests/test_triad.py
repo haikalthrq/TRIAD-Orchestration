@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
 from pathlib import Path
 import struct
@@ -10,11 +11,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from core import auto_profile, diff_guard, make_contact_sheet, orchestrator
+from core import auto_profile, diff_guard, install_global, make_contact_sheet, orchestrator
 
 
 class TestAdaptiveEffortClassifier(unittest.TestCase):
@@ -1719,8 +1721,6 @@ class TestQuotaDetectionAndComparisonSheet(unittest.TestCase):
         self.assertEqual(orchestrator.detect_quota_error(normal_review), {})
 
     def test_reviewer_quota_failure_records_error_kind_and_retry_hint_in_ledger(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             prompt = root / "prompt.md"
@@ -1764,7 +1764,6 @@ class TestQuotaDetectionAndComparisonSheet(unittest.TestCase):
 
     def test_make_contact_sheet_pair_mode_standalone_and_combined(self) -> None:
         from PIL import Image
-        from core import make_contact_sheet
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -1802,6 +1801,298 @@ class TestQuotaDetectionAndComparisonSheet(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertTrue((out_both / "contact_sheet.jpg").is_file())
             self.assertTrue((out_both / "h2h.jpg").is_file())
+
+
+class TestGlobalCliAndInstaller(unittest.TestCase):
+    def test_profile_resolution_precedence_and_git_root_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            fake_home = tdp / "home"
+            repo = tdp / "repo"
+            nested = repo / "packages" / "api"
+            nested.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            env_clean = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("TRIAD_PROFILE", "TRIAD_DEFAULT_PROFILE")
+            }
+
+            with mock.patch.dict(os.environ, env_clean, clear=True):
+                # 1. Core defaults when nothing exists
+                prof, src, base = orchestrator.resolve_profile(None, nested, home=fake_home)
+                self.assertEqual((prof, src, base), ({}, "core-defaults", None))
+
+                # 2. Global default profile (~/.config/triad/default.profile.json)
+                gprof = fake_home / ".config" / "triad" / "default.profile.json"
+                gprof.parent.mkdir(parents=True)
+                gprof.write_text(json.dumps({"name": "global-fallback"}), encoding="utf-8")
+                prof, src, base = orchestrator.resolve_profile(None, nested, home=fake_home)
+                self.assertEqual(src, "global-default")
+                self.assertEqual(prof["name"], "global-fallback")
+                self.assertEqual(base, gprof.parent.resolve())
+
+                # 3. Repo .triad/profile.json overrides global default (even from nested subdir)
+                dot_triad = repo / ".triad" / "profile.json"
+                dot_triad.parent.mkdir(parents=True)
+                dot_triad.write_text(json.dumps({"name": "repo-dot"}), encoding="utf-8")
+                prof, src, _ = orchestrator.resolve_profile(None, nested, home=fake_home)
+                self.assertEqual(src, "repo-dot-triad")
+                self.assertEqual(prof["name"], "repo-dot")
+
+                # 4. Unique repo .runtime/triad*.profile.json overrides .triad/profile.json
+                rt_prof = repo / ".runtime" / "triad-demo.profile.json"
+                rt_prof.parent.mkdir(parents=True)
+                rt_prof.write_text(json.dumps({"name": "repo-rt"}), encoding="utf-8")
+                prof, src, _ = orchestrator.resolve_profile(None, nested, home=fake_home)
+                self.assertEqual(src, "repo-runtime")
+                self.assertEqual(prof["name"], "repo-rt")
+
+                # 5. Multiple .runtime/triad*.profile.json files are ambiguous -> fall through to .triad
+                (repo / ".runtime" / "triad-other.profile.json").write_text(
+                    json.dumps({"name": "repo-rt-2"}), encoding="utf-8"
+                )
+                prof, src, _ = orchestrator.resolve_profile(None, nested, home=fake_home)
+                self.assertEqual(src, "repo-dot-triad")
+                self.assertEqual(prof["name"], "repo-dot")
+
+                # 6. Explicit --profile always wins over env and repo
+                explicit = tdp / "explicit.profile.json"
+                explicit.write_text(json.dumps({"name": "explicit-prof"}), encoding="utf-8")
+                os.environ["TRIAD_PROFILE"] = str(rt_prof)
+                prof_env, src_env, _ = orchestrator.resolve_profile(None, nested, home=fake_home)
+                self.assertEqual((src_env, prof_env["name"]), ("env", "repo-rt"))
+
+                prof_exp, src_exp, _ = orchestrator.resolve_profile(explicit, nested, home=fake_home)
+                self.assertEqual((src_exp, prof_exp["name"]), ("explicit", "explicit-prof"))
+
+    def test_install_global_dry_run_apply_preserve_rules_and_windows_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td) / "home"
+            fake_home.mkdir()
+
+            # 1. Dry-run writes nothing
+            dry = install_global.install_global(
+                home=fake_home,
+                with_rules=True,
+                dry_run=True,
+                is_windows=True,
+                python_exe="python",
+            )
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(list(fake_home.iterdir()), [])
+
+            # 2. Apply installs 4 physical copies, POSIX + Windows shims, default profile, and rules
+            applied = install_global.install_global(
+                home=fake_home,
+                with_rules=True,
+                dry_run=False,
+                is_windows=True,
+                python_exe="python",
+            )
+            self.assertTrue(applied["ok"])
+            src_hash = install_global._sha256_bytes(
+                (REPO_ROOT / "skills/triad-orchestrator/SKILL.md").read_bytes()
+            )
+            for target, rel in install_global.SKILL_TARGETS.items():
+                dst_md = fake_home / rel / "SKILL.md"
+                self.assertTrue(dst_md.is_file(), f"Missing physical skill for {target}")
+                self.assertFalse(dst_md.is_symlink())
+                self.assertFalse(dst_md.parent.is_symlink())
+                self.assertEqual(install_global._sha256_bytes(dst_md.read_bytes()), src_hash)
+
+            self.assertTrue((fake_home / ".local/bin/triad").is_file())
+            cmd_shim = fake_home / ".local/bin/triad.cmd"
+            self.assertTrue(cmd_shim.is_file())
+            self.assertIn("core\\orchestrator.py", cmd_shim.read_text(encoding="utf-8"))
+
+            prof_path = fake_home / ".config/triad/default.profile.json"
+            self.assertTrue(prof_path.is_file())
+            json.loads(prof_path.read_text(encoding="utf-8"))
+
+            # 3. Customize default profile & rules, then re-run: profile preserved & rules idempotent
+            prof_path.write_text('{"name":"custom-user-default"}\n', encoding="utf-8")
+            gemini_md = fake_home / ".gemini/GEMINI.md"
+            before_rule = gemini_md.read_text(encoding="utf-8")
+            self.assertIn("# TRIAD orchestration", before_rule)
+
+            rerun = install_global.install_global(
+                home=fake_home,
+                with_rules=True,
+                dry_run=False,
+                is_windows=False,
+            )
+            self.assertEqual(rerun["default_profile"]["status"], "preserved-existing")
+            self.assertEqual(json.loads(prof_path.read_text(encoding="utf-8"))["name"], "custom-user-default")
+            self.assertEqual(rerun["rules"]["gemini"]["status"], "unchanged")
+            self.assertEqual(gemini_md.read_text(encoding="utf-8"), before_rule)
+
+            # 4. --force-profile overwrites explicitly
+            forced = install_global.install_global(
+                home=fake_home,
+                force_profile=True,
+                dry_run=False,
+            )
+            self.assertEqual(forced["default_profile"]["status"], "written")
+            self.assertEqual(json.loads(prof_path.read_text(encoding="utf-8"))["name"], "global-default-triad")
+
+            # 5. CRLF preservation on merge_triad_rule
+            crlf_doc = "# Existing\r\n\r\nHello world.\r\n"
+            merged, changed = install_global.merge_triad_rule(crlf_doc, level="#")
+            self.assertTrue(changed)
+            self.assertNotIn("\n", merged.replace("\r\n", ""))
+            merged_again, changed_again = install_global.merge_triad_rule(merged, level="#")
+            self.assertFalse(changed_again)
+            self.assertEqual(merged_again, merged)
+
+    def test_install_global_rejects_symlink_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            fake_home = tdp / "home"
+            outside = tdp / "outside"
+            fake_home.mkdir()
+            outside.mkdir()
+            skill_root = fake_home / ".gemini/config/skills"
+            skill_root.mkdir(parents=True)
+            linked = skill_root / "triad-orchestrator"
+            try:
+                linked.symlink_to(outside, target_is_directory=True)
+            except OSError:
+                # Windows without Developer Mode / symlink privileges: simulate reparse detection
+                with mock.patch.object(
+                    install_global,
+                    "_is_link_or_reparse",
+                    side_effect=lambda p: pathlib.Path(p) == linked,
+                ):
+                    with self.assertRaises(ValueError):
+                        install_global.install_global(home=fake_home, targets=["gemini"])
+                return
+
+            with self.assertRaises(ValueError):
+                install_global.install_global(home=fake_home, targets=["gemini"])
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_cli_doctor_diff_guard_and_contact_sheet_subcommands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            fake_home = tdp / "home"
+            repo = tdp / "repo"
+            fake_home.mkdir()
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "ci@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "CI"], check=True)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            # 1. install-global via orchestrator CLI
+            p_inst = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "install-global",
+                    "--home",
+                    str(fake_home),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(p_inst.stdout)["ok"])
+
+            # 2. doctor --strict succeeds after install-global and resolves global-default
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("TRIAD_PROFILE", "TRIAD_DEFAULT_PROFILE")
+            }
+            p_doc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "doctor",
+                    "--workdir",
+                    str(repo),
+                    "--home",
+                    str(fake_home),
+                    "--strict",
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            doc = json.loads(p_doc.stdout)
+            self.assertEqual(doc["resolved_profile_source"], "global-default")
+            self.assertTrue(doc["default_profile_exists"])
+            self.assertTrue(all(v["exists"] and not v["is_symlink"] for v in doc["skills"].values()))
+
+            # 3. diff-guard subcommand forwards flags and returns PASS
+            p_dg = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "diff-guard",
+                    "--repo",
+                    str(repo),
+                ],
+                env={**env, "TRIAD_DEFAULT_PROFILE": str(fake_home / ".config/triad/default.profile.json")},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p_dg.stdout)["verdict"], "PASS")
+
+            # 4. contact-sheet subcommand forwards --help cleanly
+            p_cs = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "contact-sheet",
+                    "--help",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            self.assertIn("--inputs", p_cs.stdout)
+
+    def test_doctor_uses_engine_fallback_and_safe_path_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td) / "home"
+            bin_dir = fake_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            agy_name = "agy.exe" if os.name == "nt" else "agy"
+            agy_bin = fake_home / ".gemini" / "bin" / agy_name
+            agy_bin.parent.mkdir(parents=True)
+            agy_bin.write_text("", encoding="utf-8")
+
+            # Quoted PATH entries & nonexistent segments must not raise OSError
+            noisy_path = os.pathsep.join([f'"{bin_dir}"', str(fake_home / "missing_dir_xyz")])
+            with mock.patch.dict(os.environ, {"PATH": noisy_path}, clear=False):
+                self.assertTrue(install_global._is_dir_on_path(bin_dir))
+
+            # doctor_report discovers fallback agy binary even when shutil.which returns None
+            with (
+                mock.patch.object(orchestrator.shutil, "which", return_value=None),
+                mock.patch.object(install_global.shutil, "which", return_value=None),
+                mock.patch.object(orchestrator.pathlib.Path, "home", return_value=fake_home),
+            ):
+                rep = install_global.doctor_report(workdir=fake_home, home=fake_home)
+            self.assertEqual(rep["binaries"]["agy"], str(agy_bin))
+
+            # Default global profile aligns with auto_profile engine/effort defaults
+            dprof = install_global.default_global_profile_dict()
+            self.assertEqual(dprof["builder"]["engine"], "claude")
+            self.assertEqual(dprof["reviewer"]["engine"], "codex")
+            self.assertEqual(dprof["reviewer"]["effort_ranges"]["codex"], ["high", "xhigh"])
 
 
 class TestRepoHygiene(unittest.TestCase):
