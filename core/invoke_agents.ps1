@@ -36,26 +36,32 @@ function Invoke-TriadBuilder {
         [string]$Workdir = '.',
         [string]$Profile = '',
         [ValidateSet('','claude','codex','agy')][string]$Engine = '',
+        [string]$Mode = '',
         [string]$Model = '',
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
         [ValidateSet('','low','medium','high','xhigh')][string]$Effort = '',
         [ValidateSet('','low','medium','high')][string]$EscalatedFrom = '',
         [string]$McpConfig = '',
+        [string]$SettingSources = '',
+        [switch]$DisableUserHooks,
         [string]$RunName = 'builder',
         [string]$Ledger = '',
         [switch]$NoEphemeral,
         [switch]$DryRun
     )
     $pyArgs = @($script:OrchestratorPy, 'builder', '--prompt', $PromptFile, '--out-dir', $OutDir, '--workdir', $Workdir, '--tier', $Tier, '--run-name', $RunName)
-    if ($Profile)       { $pyArgs += @('--profile', $Profile) }
-    if ($Engine)        { $pyArgs += @('--engine', $Engine) }
-    if ($Model)         { $pyArgs += @('--model', $Model) }
-    if ($Effort)        { $pyArgs += @('--effort', $Effort) }
-    if ($EscalatedFrom) { $pyArgs += @('--escalated-from', $EscalatedFrom) }
-    if ($McpConfig)     { $pyArgs += @('--mcp-config', $McpConfig) }
-    if ($Ledger)        { $pyArgs += @('--ledger', $Ledger) }
-    if ($NoEphemeral)   { $pyArgs += '--no-ephemeral' }
-    if ($DryRun)        { $pyArgs += '--dry-run' }
+    if ($Profile)          { $pyArgs += @('--profile', $Profile) }
+    if ($Engine)           { $pyArgs += @('--engine', $Engine) }
+    if ($Mode)             { $pyArgs += @('--mode', $Mode) }
+    if ($Model)            { $pyArgs += @('--model', $Model) }
+    if ($Effort)           { $pyArgs += @('--effort', $Effort) }
+    if ($EscalatedFrom)    { $pyArgs += @('--escalated-from', $EscalatedFrom) }
+    if ($McpConfig)        { $pyArgs += @('--mcp-config', $McpConfig) }
+    if ($SettingSources)   { $pyArgs += @('--setting-sources', $SettingSources) }
+    if ($DisableUserHooks) { $pyArgs += '--disable-user-hooks' }
+    if ($Ledger)           { $pyArgs += @('--ledger', $Ledger) }
+    if ($NoEphemeral)      { $pyArgs += '--no-ephemeral' }
+    if ($DryRun)           { $pyArgs += '--dry-run' }
     & python @pyArgs
 }
 

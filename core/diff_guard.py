@@ -11,6 +11,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -41,6 +42,20 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def _detect_sandbox_env_failure(output_text: str) -> str | None:
+    """Detect read-only sandbox temp-dir permission failures without masking real test failures."""
+    low = (output_text or "").lower()
+    has_perm = any(tok in low for tok in ("permissionerror", "permission denied", "access is denied", "read-only file system", "winerror 5"))
+    has_tmp = any(tok in low for tok in ("tempfile", "temporarydirectory", "mkdtemp", "tempdir", "appdata\\local\\temp", "/tmp/", "'/tmp'", '"/tmp"'))
+    if has_perm and has_tmp:
+        return (
+            "Verifier failure appears caused by a read-only sandbox blocking temporary directory creation. "
+            "Re-run diff_guard.py --run-verifier on the host (or pass --verifier-tempdir to a writable scratch path) "
+            "while keeping this verdict FAIL until verified."
+        )
+    return None
+
+
 def run_diff_guard(
     repo: pathlib.Path,
     *,
@@ -49,6 +64,7 @@ def run_diff_guard(
     base_ref: str = "HEAD",
     hash_files: list[str] | None = None,
     run_custom_verifier: bool = False,
+    verifier_tempdir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     prof = profile or {}
     guards = prof.get("guards", {})
@@ -95,20 +111,33 @@ def run_diff_guard(
     custom_result: dict[str, Any] | None = None
     custom_cmd = prof.get("verifier", {}).get("command")
     if run_custom_verifier and custom_cmd:
+        run_env = None
+        if verifier_tempdir:
+            td = str(pathlib.Path(verifier_tempdir).resolve())
+            run_env = dict(os.environ)
+            run_env["TMP"] = td
+            run_env["TEMP"] = td
+            run_env["TMPDIR"] = td
         proc = subprocess.run(
             custom_cmd,
             cwd=str(repo),
             shell=isinstance(custom_cmd, str),
+            env=run_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             check=False,
         )
+        tail = "\n".join(proc.stdout.splitlines()[-40:])
         custom_result = {
             "command": custom_cmd,
             "rc": proc.returncode,
-            "output_tail": "\n".join(proc.stdout.splitlines()[-40:]),
+            "output_tail": tail,
         }
+        if proc.returncode != 0:
+            env_hint = _detect_sandbox_env_failure(proc.stdout)
+            if env_hint:
+                custom_result["sandbox_env_hint"] = env_hint
 
     head_ok = True if not expected_head else (head.lower() == expected_head.lower())
     custom_ok = True if custom_result is None else (custom_result["rc"] == 0)
@@ -136,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-ref", default="HEAD", help="Optional commit/branch ref for committed diff check")
     ap.add_argument("--hash-files", nargs="*", default=[], help="Extra repo-relative files to SHA-256 hash")
     ap.add_argument("--run-verifier", action="store_true", help="Also execute profile verifier.command")
+    ap.add_argument("--verifier-tempdir", default=None, help="Optional writable TMP/TEMP/TMPDIR path for verifier.command")
     args = ap.parse_args(argv)
 
     repo_path = pathlib.Path(args.repo).resolve()
@@ -155,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         base_ref=args.base_ref,
         hash_files=args.hash_files,
         run_custom_verifier=args.run_verifier,
+        verifier_tempdir=args.verifier_tempdir,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["verdict"] == "PASS" else 1

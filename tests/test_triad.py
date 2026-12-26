@@ -1312,6 +1312,169 @@ class TestModelsByTierAndPlaytestMode(unittest.TestCase):
             self.assertIn("mcp__Roblox_Studio__save_place", plan["command"][disallowed_idx])
 
 
+class TestHookIsolationVanillaWebAndSandboxGuards(unittest.TestCase):
+    def test_claude_builder_hook_isolation_setting_sources(self) -> None:
+        cmd = orchestrator.build_claude_command(
+            model="claude-sonnet-5-6",
+            effort="medium",
+            setting_sources="project,local",
+            claude_exe="claude",
+        )
+        self.assertIn("--setting-sources", cmd)
+        idx = cmd.index("--setting-sources")
+        self.assertEqual(cmd[idx + 1], "project,local")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            brief = root / "brief.md"
+            brief.write_text("Fix CSS button contrast.\n", encoding="utf-8")
+            prof = root / "profile.json"
+            prof.write_text(
+                json.dumps(
+                    {
+                        "name": "hook-test",
+                        "builder": {
+                            "engine": "claude",
+                            "default_model": "claude-sonnet-5-6",
+                            "disable_user_hooks": True,
+                            "strict_mcp": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(brief), "--out-dir", str(root / "out"),
+                    "--profile", str(prof), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan1 = json.loads(p1.stdout)
+            self.assertEqual(plan1["setting_sources"], "project,local")
+            self.assertIn("--setting-sources", plan1["command"])
+
+            p2 = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(brief), "--out-dir", str(root / "out"),
+                    "--profile", "auto", "--workdir", str(REPO_ROOT),
+                    "--disable-user-hooks", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan2 = json.loads(p2.stdout)
+            self.assertEqual(plan2["setting_sources"], "project,local")
+            self.assertIn("--setting-sources", plan2["command"])
+
+    def test_resolve_executable_finds_gemini_bin_agy(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            win_agy = fake_home / ".gemini" / "bin" / "agy.exe"
+            win_agy.parent.mkdir(parents=True)
+            win_agy.write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(orchestrator.shutil, "which", return_value=None),
+                mock.patch.object(orchestrator.platform, "system", return_value="Windows"),
+                mock.patch.object(orchestrator.pathlib.Path, "home", return_value=fake_home),
+            ):
+                self.assertEqual(orchestrator.resolve_executable("agy"), str(win_agy))
+
+            posix_agy = fake_home / ".gemini" / "bin" / "agy"
+            posix_agy.write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(orchestrator.shutil, "which", return_value=None),
+                mock.patch.object(orchestrator.platform, "system", return_value="Linux"),
+                mock.patch.object(orchestrator.pathlib.Path, "home", return_value=fake_home),
+            ):
+                self.assertEqual(orchestrator.resolve_executable("agy"), str(posix_agy))
+
+    def test_detects_zero_build_python_and_vanilla_web_static(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "py_web_app"
+            (repo / "web").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text("import unittest\n", encoding="utf-8")
+            (repo / "web" / "index.html").write_text("<!doctype html><h1>Demo</h1>\n", encoding="utf-8")
+            (repo / "web" / "styles.css").write_text("body { margin: 0; }\n", encoding="utf-8")
+            (repo / "web" / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+
+            prof = auto_profile.discover_profile(repo)
+            self.assertEqual(prof["discovery"]["detected_stacks"], ["python", "web-static"])
+            self.assertTrue(prof["workflow"]["visual_pass_applicable"])
+            self.assertEqual(prof["workflow"]["recommended_passes"], ["visual", "binary"])
+            self.assertEqual(prof["verifier"]["command"], "python -m unittest discover -s tests")
+            self.assertIn(r"\bcss\b", prof["effort_signals"]["low"])
+            self.assertIn(r"\bvisual redesign\b", prof["effort_signals"]["high"])
+
+        # Negative checks: stray .html without CSS/JS, and generic assets/ dir on Roblox repo should NOT trigger web-static
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "py_docs_only"
+            (repo / "docs").mkdir(parents=True)
+            (repo / "pyproject.toml").write_text("[project]\nname = 'docs'\n", encoding="utf-8")
+            (repo / "docs" / "report.html").write_text("<html></html>\n", encoding="utf-8")
+            prof = auto_profile.discover_profile(repo)
+            self.assertEqual(prof["discovery"]["detected_stacks"], ["python"])
+            self.assertFalse(prof["workflow"]["visual_pass_applicable"])
+
+            rbx = pathlib.Path(td) / "rbx_assets"
+            (rbx / "assets").mkdir(parents=True)
+            (rbx / "default.project.json").write_text('{"name":"demo"}', encoding="utf-8")
+            (rbx / "assets" / "report.html").write_text("<html></html>\n", encoding="utf-8")
+            (rbx / "assets" / "viewer.js").write_text("console.log(1);\n", encoding="utf-8")
+            rprof = auto_profile.discover_profile(rbx)
+            self.assertEqual(rprof["discovery"]["detected_stacks"], ["roblox-studio"])
+            self.assertEqual(rprof["discovery"]["matched_adapter"], "roblox-studio")
+
+    def test_diff_guard_verifier_tempdir_and_sandbox_env_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            custom_tmp = pathlib.Path(td) / "writable_tmp"
+            repo.mkdir()
+            custom_tmp.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+            # 1. --verifier-tempdir forwards TMP/TEMP/TMPDIR to custom verifier
+            prof_ok = {
+                "verifier": {
+                    "command": f'"{sys.executable}" -c "import os, pathlib; assert pathlib.Path(os.environ[\'TMP\']).resolve() == pathlib.Path(r\'{custom_tmp}\').resolve()"'
+                }
+            }
+            res_ok = diff_guard.run_diff_guard(
+                repo, profile=prof_ok, run_custom_verifier=True, verifier_tempdir=custom_tmp
+            )
+            self.assertEqual(res_ok["verdict"], "PASS")
+            self.assertEqual(res_ok["custom_verifier"]["rc"], 0)
+
+            # 2. Read-only sandbox TemporaryDirectory PermissionError emits sandbox_env_hint while staying FAIL (Windows & POSIX)
+            prof_perm = {
+                "verifier": {
+                    "command": f'"{sys.executable}" -c "import sys; print(\'PermissionError: [WinError 5] Access is denied in tempfile.TemporaryDirectory\'); sys.exit(1)"'
+                }
+            }
+            res_fail = diff_guard.run_diff_guard(repo, profile=prof_perm, run_custom_verifier=True)
+            self.assertEqual(res_fail["verdict"], "FAIL")
+            self.assertIn("sandbox_env_hint", res_fail["custom_verifier"])
+
+            prof_posix = {
+                "verifier": {
+                    "command": f'"{sys.executable}" -c "import sys; print(\'OSError: [Errno 30] Read-only file system: \\x27/tmp/test_dir\\x27\'); sys.exit(1)"'
+                }
+            }
+            res_posix = diff_guard.run_diff_guard(repo, profile=prof_posix, run_custom_verifier=True)
+            self.assertEqual(res_posix["verdict"], "FAIL")
+            self.assertIn("sandbox_env_hint", res_posix["custom_verifier"])
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET

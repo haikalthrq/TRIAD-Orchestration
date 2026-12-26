@@ -536,11 +536,19 @@ def resolve_executable(name: str, env_override: str = "") -> str:
                 return str(cand)
         if name == "agy":
             for cand in (
+                pathlib.Path.home() / ".gemini" / "bin" / "agy.exe",
                 pathlib.Path.home() / ".local" / "bin" / "agy.exe",
                 pathlib.Path(os.environ.get("APPDATA", "")) / "npm" / "agy.cmd",
             ):
                 if cand.exists():
                     return str(cand)
+    elif name == "agy":
+        for cand in (
+            pathlib.Path.home() / ".gemini" / "bin" / "agy",
+            pathlib.Path.home() / ".local" / "bin" / "agy",
+        ):
+            if cand.exists():
+                return str(cand)
     return name
 
 
@@ -554,6 +562,7 @@ def build_claude_command(
     strict_mcp: bool = True,
     no_chrome: bool = True,
     disable_slash_commands: bool = True,
+    setting_sources: str | None = None,
     safe_mode: bool = False,
     permission_mode: str | None = None,
     permission_prompts: str | None = None,
@@ -571,6 +580,8 @@ def build_claude_command(
     ]
     if safe_mode:
         cmd.append("--safe-mode")
+    if setting_sources:
+        cmd += ["--setting-sources", setting_sources]
     if permission_mode:
         cmd += ["--permission-mode", permission_mode]
     if permission_prompts:
@@ -884,6 +895,9 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     stdin_text = prompt_text
     plan_extra: dict[str, Any] = {}
     if engine == "claude":
+        setting_sources = getattr(args, "setting_sources", None) or bcfg.get("setting_sources")
+        if not setting_sources and (getattr(args, "disable_user_hooks", False) or bool(bcfg.get("disable_user_hooks", False))):
+            setting_sources = "project,local"
         cmd = build_claude_command(
             model=model,
             effort=effort,
@@ -893,9 +907,12 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             strict_mcp=bool(bcfg.get("strict_mcp", True)),
             no_chrome=bool(bcfg.get("no_chrome", True)),
             disable_slash_commands=bool(bcfg.get("disable_slash_commands", True)),
+            setting_sources=str(setting_sources).strip() if setting_sources else None,
             no_session_persistence=False,
         )
         plan_extra["disallowed_tools_count"] = len(bcfg.get("disallowed_tools", []))
+        if setting_sources:
+            plan_extra["setting_sources"] = str(setting_sources).strip()
     elif engine == "codex":
         ephemeral = (not args.no_ephemeral) and bool(bcfg.get("codex_ephemeral", True))
         ignore_cfg = bool(bcfg.get("strict_mcp", True)) and not mcp_cfg
@@ -1339,6 +1356,16 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
     pb.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
     pb.add_argument("--mcp-config", default=None)
+    pb.add_argument(
+        "--setting-sources",
+        default=None,
+        help="Comma-separated Claude setting sources to load (e.g. 'project,local' to skip user hooks that rely on stripped MCP servers)",
+    )
+    pb.add_argument(
+        "--disable-user-hooks",
+        action="store_true",
+        help="Claude Builder shorthand for --setting-sources project,local (avoids user pre-tool hooks conflicting with --strict-mcp-config)",
+    )
     pb.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
     pb.add_argument("--run-name", default="builder")
     pb.add_argument("--ledger", default=None)
