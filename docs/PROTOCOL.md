@@ -60,7 +60,7 @@ Never rely on prose instructions alone to prevent token bloat or accidental tool
 
 - **No artificial USD hard caps:** Never pass `--max-budget-usd` that could terminate a Builder session mid-save.
 - **Session persistence opt-in (`--no-ephemeral`):** Ephemeral mode keeps Reviewer runs strictly isolated and avoids cluttering local session stores. Pass `--no-ephemeral` when you intentionally want session-based local usage trackers to record Codex, Claude, or OMP sessions.
-- **Prerequisites for `--engine agy` / `--engine omp`:** `--engine agy` requires the Antigravity CLI (`agy`) on `PATH` (or `TRIAD_AGY_EXE`). `--engine omp` requires Oh-My-Pi (`omp`) on `PATH` (or `TRIAD_OMP_EXE`); on Windows, OMP's `antigravity-cli/*` provider also requires `nc` (e.g., MSYS2 `openbsd-netcat`) on `PATH` for its tool bridge.
+- **Prerequisites for `--engine agy` / `--engine omp`:** `--engine agy` requires the Antigravity CLI (`agy`) on `PATH` (or `TRIAD_AGY_EXE`), or on Windows inside WSL via `agy_wsl_distro` / `TRIAD_AGY_WSL_DISTRO` (e.g., `Debian`). `--engine omp` requires Oh-My-Pi (`omp`) on `PATH` (or `TRIAD_OMP_EXE`); on Windows, OMP's `antigravity-cli/*` provider also requires `nc` (e.g., MSYS2 `openbsd-netcat`) on `PATH` for its tool bridge.
 - **Hard image guards on all engines:** Pass 1 enforces `1 <= images <= max_images` (`<= 8` default); Pass 2 forbids images (`0`).
 
 ---

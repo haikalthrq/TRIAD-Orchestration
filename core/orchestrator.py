@@ -835,6 +835,17 @@ def build_codex_builder_command(
     return cmd
 
 
+def windows_to_wsl_path(path_str: str) -> str:
+    """Convert a Windows drive path (e.g. `D:\\foo\\bar`) to its WSL `/mnt/<drive>/...` path."""
+    s = str(path_str).strip()
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
+    if not m:
+        return s
+    drive = m.group(1).lower()
+    rest = m.group(2).replace("\\", "/")
+    return f"/mnt/{drive}/{rest}"
+
+
 def build_agy_command(
     *,
     model: str,
@@ -845,11 +856,25 @@ def build_agy_command(
     no_server: bool = True,
     settings_path: str | None = None,
     skip_permissions: bool = False,
+    wsl_distro: str | None = None,
+    wsl_cwd: str | None = None,
     agy_exe: str | None = None,
 ) -> list[str]:
-    """Build Antigravity CLI (`agy`) headless stream-json command (no `-p` when streaming stdin)."""
-    exe = agy_exe or resolve_executable("agy", "TRIAD_AGY_EXE")
-    cmd = [
+    """Build Antigravity CLI (`agy`) headless stream-json command (no `-p` when streaming stdin).
+
+    When `wsl_distro` is set on Windows, invokes `agy` inside that WSL distro via
+    `wsl -d <distro> [--cd <wsl_cwd>] -- bash -lc ...` while preserving exact argv quoting.
+    """
+    use_wsl = bool(wsl_distro)
+    if use_wsl:
+        exe = agy_exe or os.environ.get("TRIAD_AGY_EXE") or "agy"
+    else:
+        exe = agy_exe or resolve_executable("agy", "TRIAD_AGY_EXE")
+    resolved_settings = settings_path
+    if use_wsl and resolved_settings and not resolved_settings.lstrip().startswith("{"):
+        resolved_settings = windows_to_wsl_path(resolved_settings)
+
+    agy_cmd = [
         exe,
         "--input-format",
         "stream-json",
@@ -863,15 +888,30 @@ def build_agy_command(
         mode,
     ]
     if disable_slash_commands:
-        cmd.append("--disable-slash-commands")
+        agy_cmd.append("--disable-slash-commands")
     if no_server:
-        cmd.append("--no-server")
+        agy_cmd.append("--no-server")
     if sandbox:
-        cmd.append("--sandbox")
-    if settings_path:
-        cmd += ["--settings", settings_path]
+        agy_cmd.append("--sandbox")
+    if resolved_settings:
+        agy_cmd += ["--settings", resolved_settings]
     if skip_permissions:
-        cmd.append("--dangerously-skip-permissions")
+        agy_cmd.append("--dangerously-skip-permissions")
+
+    if not use_wsl:
+        return agy_cmd
+
+    cmd = ["wsl", "-d", str(wsl_distro)]
+    if wsl_cwd:
+        cmd += ["--cd", windows_to_wsl_path(wsl_cwd)]
+    cmd += [
+        "--",
+        "bash",
+        "-lc",
+        'export PATH="$HOME/.local/bin:$PATH"; exec "$@"',
+        "_",
+        *agy_cmd,
+    ]
     return cmd
 
 
@@ -883,6 +923,8 @@ def build_agy_reviewer_command(
     settings_path: str,
     images: list[str] | None = None,
     max_images: int = 8,
+    wsl_distro: str | None = None,
+    wsl_cwd: str | None = None,
     agy_exe: str | None = None,
 ) -> list[str]:
     """Build strictly read-only Antigravity CLI Reviewer command (`--mode plan` + deny settings)."""
@@ -896,6 +938,8 @@ def build_agy_reviewer_command(
         no_server=True,
         settings_path=settings_path,
         skip_permissions=False,
+        wsl_distro=wsl_distro,
+        wsl_cwd=wsl_cwd,
         agy_exe=agy_exe,
     )
 
@@ -1118,6 +1162,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         agy_mode = str(bcfg.get("agy_mode", "accept-edits"))
         agy_settings = bcfg.get("agy_settings")
         agy_skip = bool(bcfg.get("agy_skip_permissions", False))
+        agy_wsl = bcfg.get("agy_wsl_distro") or os.environ.get("TRIAD_AGY_WSL_DISTRO") or None
         cmd = build_agy_command(
             model=model,
             effort=effort,
@@ -1127,10 +1172,14 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             no_server=True,
             settings_path=str(agy_settings) if agy_settings else None,
             skip_permissions=agy_skip,
+            wsl_distro=str(agy_wsl) if agy_wsl else None,
+            wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if agy_wsl else None,
         )
         stdin_text = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
         plan_extra["agy_mode"] = agy_mode
         plan_extra["sandbox"] = True
+        if agy_wsl:
+            plan_extra["wsl_distro"] = str(agy_wsl)
         plan_extra["disallowed_tools_count"] = 0
     else:  # omp
         ephemeral = (not args.no_ephemeral) and bool(bcfg.get("omp_ephemeral", True))
@@ -1374,18 +1423,23 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             plan_extra["image_delivery"] = "prompt_read_tool"
     elif engine == "agy":
         readonly_settings = build_agy_readonly_settings(args.pass_kind)
+        agy_wsl = rcfg.get("agy_wsl_distro") or os.environ.get("TRIAD_AGY_WSL_DISTRO") or None
         cmd = build_agy_reviewer_command(
             model=model,
             effort=effort,
             pass_kind=args.pass_kind,
-            settings_path=str(agy_settings_file),
+            settings_path=str(agy_settings_file.resolve()) if agy_wsl else str(agy_settings_file),
             images=args.images,
             max_images=max_images,
+            wsl_distro=str(agy_wsl) if agy_wsl else None,
+            wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if agy_wsl else None,
         )
         plan_extra = {
             "readonly_settings": readonly_settings,
             "zero_user_mcp": True,
         }
+        if agy_wsl:
+            plan_extra["wsl_distro"] = str(agy_wsl)
         if args.pass_kind == "visual":
             plan_extra["image_delivery"] = "prompt_read_tool"
     else:  # omp

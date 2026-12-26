@@ -1042,6 +1042,25 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                 settings_path="ro.json", images=["a.jpg"],
             )
 
+        # Windows -> WSL bridge for --engine agy (translates drive paths & preserves argv quoting)
+        self.assertEqual(orchestrator.windows_to_wsl_path(r"D:\Games\My Mod"), "/mnt/d/Games/My Mod")
+        self.assertEqual(orchestrator.windows_to_wsl_path("/already/posix"), "/already/posix")
+        cmd_wsl = orchestrator.build_agy_command(
+            model="gemini-helium",
+            effort="medium",
+            mode="accept-edits",
+            sandbox=True,
+            settings_path=r"D:\Games\ro.settings.json",
+            skip_permissions=True,
+            wsl_distro="Debian",
+            wsl_cwd=r"D:\Games\My Mod",
+            agy_exe="agy",
+        )
+        self.assertEqual(cmd_wsl[:5], ["wsl", "-d", "Debian", "--cd", "/mnt/d/Games/My Mod"])
+        self.assertIn("agy", cmd_wsl)
+        self.assertEqual(cmd_wsl[cmd_wsl.index("--settings") + 1], "/mnt/d/Games/ro.settings.json")
+        self.assertIn("--dangerously-skip-permissions", cmd_wsl)
+
     def test_parse_agy_stream_success_and_error(self) -> None:
         lines = [
             json.dumps({"event": "init", "conversation_id": "cid-1", "init": {"cwd": "/repo", "tools": ["read_file", "run_command"], "permission_mode": "request-review", "model": "gemini-4-neon-high"}}),
