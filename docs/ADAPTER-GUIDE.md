@@ -40,7 +40,8 @@ adapters/<adapter-name>/
     "models": {
       "claude": "claude-opus-5-6",
       "codex": "gpt-6.3-astra",
-      "agy": "gemini-4-neon-high"
+      "agy": "gemini-4-neon-high",
+      "omp": "antigravity-cli/gemini-helium"
     },
     "mcp_config": "mcp.example.json",
     "strict_mcp": true,
@@ -55,10 +56,18 @@ adapters/<adapter-name>/
     "models": {
       "codex": "gpt-6.3-astra",
       "claude": "claude-opus-5-6",
-      "agy": "gemini-4-neon-high"
+      "agy": "gemini-4-neon-high",
+      "omp": "antigravity-cli/gemini-helium"
     },
     "effort_ranges": {
       "codex": ["high", "xhigh"]
+    },
+    "effort_models": {
+      "claude": {
+        "low": "claude-sonnet-5-6",
+        "medium": "claude-sonnet-5-6",
+        "high": "claude-opus-5-6"
+      }
     },
     "max_images": 6,
     "ephemeral": true
@@ -85,7 +94,7 @@ adapters/<adapter-name>/
 
 > **Tip on `effort_signals`:** `core/orchestrator.py` automatically strips URLs, file paths, and dotted hierarchy paths before matching signals so directory names never cause false `medium`/`high` triggers. Prefer specific domain regexes (`\bword\b`).
 
-> **Tip on role-swapping (`--engine claude | codex | agy`):** When overriding `--engine` without `--model`, `core/orchestrator.py` checks `models[engine]` first and falls back to `DEFAULT_ENGINE_MODELS[engine]` so a model slug from one engine never leaks into another. Using `--engine agy` requires the Antigravity CLI (`agy`) installed and authenticated on `PATH`. Pass `--no-ephemeral` when you want local session-based telemetry tools to persist Codex or Claude Reviewer session records.
+> **Tip on role-swapping (`--engine claude | codex | agy | omp`):** When overriding `--engine` without `--model`, `core/orchestrator.py` checks `models[engine]` first and falls back to `DEFAULT_ENGINE_MODELS[engine]` so a model slug from one engine never leaks into another. Using `--engine agy` requires the Antigravity CLI (`agy`) on `PATH`; `--engine omp` requires Oh-My-Pi (`omp`) on `PATH` (or `TRIAD_OMP_EXE`), and sets strict `--no-tools --tools ...` allow-lists automatically. Pass `--no-ephemeral` when you want local session-based telemetry tools to persist Codex, Claude, or OMP session records.
 
 ---
 

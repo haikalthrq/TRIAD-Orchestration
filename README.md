@@ -3,7 +3,7 @@
 [![CI](https://github.com/haikalthrq/TRIAD-Orchestration/actions/workflows/ci.yml/badge.svg)](https://github.com/haikalthrq/TRIAD-Orchestration/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Zero Core Dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)
-![Engines](https://img.shields.io/badge/engines-claude%20%7C%20codex%20%7C%20agy-purple)
+![Engines](https://img.shields.io/badge/engines-claude%20%7C%20codex%20%7C%20agy%20%7C%20omp-purple)
 
 A **model-agnostic, engine-swappable, anti-bias Tri-Agent orchestration framework** for running an **Orchestrator + Autonomous Builder CLI + Isolated Independent Reviewer CLI** across software, 3D, and multi-file engineering repositories.
 
@@ -19,9 +19,9 @@ Built from real multi-day production runs (`5,535` logged turns across 3 CLI eng
 ```mermaid
 flowchart LR
     O["Orchestrator\n(Antigravity, Claude Code, or Codex)\n• Scopes short sessions (<200k ctx)\n• Factual Context Index\n• 1-turn Contact Sheet\n• Zero-taste mechanical fixes"]
-    B["Builder CLI\n(--engine claude | codex | agy)\n• Single-writer access\n• Strict MCP/tool isolation\n• Adaptive effort (low/med/high)"]
-    R1["Reviewer Pass 1\n(--engine codex | claude | agy)\n• Pure Visual / UX Diff\n• Read-only / 0 MCPs / 0 hooks"]
-    R2["Reviewer Pass 2\n(--engine codex | claude | agy)\n• Read-only Technical Audit\n• Transparent repo verifier\n• Delta or full scope"]
+    B["Builder CLI\n(--engine claude | codex | agy | omp)\n• Single-writer access\n• Strict MCP/tool isolation\n• Adaptive effort (low/med/high)"]
+    R1["Reviewer Pass 1\n(--engine codex | claude | agy | omp)\n• Pure Visual / UX Diff\n• Read-only / 0 MCPs / 0 hooks"]
+    R2["Reviewer Pass 2\n(--engine codex | claude | agy | omp)\n• Read-only Technical Audit\n• Transparent repo verifier\n• Delta or full scope"]
 
     O -->|"Lean 1-page brief + facts"| B
     B -->|"Saved artifacts"| O
@@ -85,10 +85,10 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 ## Key Capabilities
 
 - **Zero-Token Adaptive Repo Bootstrap (`core/auto_profile.py` & `triad init`):** Point `python core/orchestrator.py init --repo /path/to/any-project` (or pass `--profile auto`) at any repository — even stacks without a dedicated adapter or multi-stack monorepos (Python, Rust, Go, Node/TS, Flutter/Dart, Unity/.NET, PHP, JVM, or custom). Inspects real files on disk to synthesize `.triad/profile.json` with verified `verifier.command`s, stack-specific forbidden globs & watched hashes, `visual_pass_applicable`, and tailored effort signals — never guessing scripts that do not exist.
-- **Full Multi-Engine Role-Swapping (`--engine claude | codex | agy`):** Run **any** host agent (Antigravity, Claude Code, or Codex) as Orchestrator and freely assign `claude`, `codex`, or `agy` (Antigravity CLI) as Builder **or** Reviewer — with mechanically enforced isolation across all 6 `(role, engine)` pairs, engine-aware default model resolution, and optional `--no-ephemeral` when you want local session-based trackers to record Reviewer/Codex sessions.
-- **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code, Codex, or Antigravity model (`--model`), enforcing isolation flags mechanically instead of relying on prose reminders.
-- **Deterministic Adaptive Effort (`--tier auto`, `low | medium | high | xhigh`):** Zero-token local classifier chooses effort from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Supports per-role/per-engine `effort_range` / `effort_ranges` (defaulting Codex Reviewer to **`high` ↔ `xhigh`** for sharper QA at low token cost), emits `MIXED_SCOPE_WARNING` on mixed briefs, and supports explicit escalation (`--escalated-from low|medium|high`).
-- **Physical Reviewer Isolation:** Passes `--ignore-user-config` + `-s read-only --ephemeral` (Codex), `--safe-mode --permission-mode plan --permission-prompts none` (Claude), or `--mode plan --sandbox --settings <deny-json>` (Antigravity CLI) so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
+- **Full Multi-Engine Role-Swapping (`--engine claude | codex | agy | omp`):** Run **any** host agent (Antigravity, Claude Code, Codex, or Oh-My-Pi) as Orchestrator and freely assign `claude`, `codex`, `agy` (Antigravity CLI), or `omp` (Oh-My-Pi CLI) as Builder **or** Reviewer — with mechanically enforced isolation across all 8 `(role, engine)` pairs, engine-aware default model resolution, and optional `--no-ephemeral` when you want local session-based trackers to record Reviewer/Codex/OMP sessions.
+- **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code, Codex, Antigravity, or Oh-My-Pi provider/model (`--model`), enforcing isolation flags mechanically instead of relying on prose reminders.
+- **Deterministic Adaptive Effort (`--tier auto`, `low | medium | high | xhigh`) & Hybrid Model Routing (`effort_models`):** Zero-token local classifier chooses effort from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Supports per-role/per-engine `effort_range` / `effort_ranges` (defaulting Codex Reviewer to **`high` ↔ `xhigh`** for sharper QA at low token cost), optional tier-aware `effort_models` (e.g., routing routine `low`/`medium` reviews to Sonnet and escalating `high`/P0 audits to Opus), emits `MIXED_SCOPE_WARNING` on mixed briefs, and supports explicit escalation (`--escalated-from low|medium|high`).
+- **Physical Reviewer Isolation:** Passes `--ignore-user-config` + `-s read-only --ephemeral` (Codex), `--safe-mode --permission-mode plan --permission-prompts none` (Claude), `--mode plan --sandbox --settings <deny-json>` (Antigravity CLI), or `--no-tools --tools read,grep,glob[,bash] --no-extensions --no-skills --no-rules --no-context-files --no-session` (Oh-My-Pi CLI) so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
 - **1-Turn Visual Contact Sheets (`core/make_contact_sheet.py`):** Resizes captures to `1024–1280px` JPEG for Reviewer Pass 1 and composes one labeled grid image for the Orchestrator.
 - **Universal Pass 2 Verifier (`core/diff_guard.py`):** Transparent read-only check for Git HEAD/status hygiene, forbidden tracked file globs, protected-path diffs, file SHA-256 manifests, and optional project verifier commands.
 - **JSONL Usage Ledger (`core/orchestrator.py ledger`):** Automatically tracks `model`, `effort`, `turns`, `tokens`, `cost_usd`, `stop_hooks`, and `duration_sec` across every run.
@@ -100,7 +100,7 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 
 ### Prerequisites
 - Python 3.10+ (standard library for core; `pip install pillow` for `make_contact_sheet.py`)
-- Optional CLIs for live agent execution: [Claude Code CLI](https://docs.anthropic.com) (`claude`), [Codex CLI](https://github.com/openai/codex) (`codex`), and/or Antigravity CLI (`agy`, authenticated and on `PATH` for `--engine agy`)
+- Optional CLIs for live agent execution: [Claude Code CLI](https://docs.anthropic.com) (`claude`), [Codex CLI](https://github.com/openai/codex) (`codex`), Antigravity CLI (`agy`, authenticated and on `PATH` for `--engine agy`), and/or Oh-My-Pi CLI (`omp`, on `PATH` or `TRIAD_OMP_EXE` for `--engine omp`; Windows `antigravity-cli/*` models require `nc` on `PATH`)
 
 ### 0. Auto-bootstrap ANY repository (`$0` tokens, no adapter required)
 ```bash
