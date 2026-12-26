@@ -333,21 +333,93 @@ def load_profile(profile_path: str | pathlib.Path | None) -> dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _find_git_root(start: pathlib.Path) -> pathlib.Path | None:
+    """Return the enclosing Git repository root for `start`, or None if outside Git."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode == 0 and proc.stdout.strip():
+        return pathlib.Path(proc.stdout.strip()).resolve()
+    return None
+
+
+def resolve_profile_path(
+    profile_arg: str | pathlib.Path | None,
+    workdir: str | pathlib.Path = ".",
+    *,
+    home: str | pathlib.Path | None = None,
+) -> tuple[pathlib.Path | None, str]:
+    """Return `(profile_file_or_None, source_label)` following deterministic precedence:
+
+    1. `--profile auto` -> on-the-fly stack discovery
+    2. explicit `--profile <path>`
+    3. `$TRIAD_PROFILE` environment variable
+    4. repo-local `.runtime/triad*.profile.json` (when unique)
+    5. repo-local `.triad/profile.json`
+    6. global default (`$TRIAD_DEFAULT_PROFILE` or `~/.config/triad/default.profile.json`)
+    7. core defaults (`{}`)
+    """
+    if profile_arg is not None and str(profile_arg).strip().lower() == "auto":
+        return None, "auto-discovered"
+    if profile_arg:
+        return pathlib.Path(profile_arg).expanduser().resolve(), "explicit"
+
+    env_profile = os.environ.get("TRIAD_PROFILE", "").strip()
+    if env_profile:
+        return pathlib.Path(env_profile).expanduser().resolve(), "env"
+
+    wd = pathlib.Path(workdir).expanduser().resolve()
+    search_roots = [wd]
+    git_root = _find_git_root(wd)
+    if git_root and git_root not in search_roots:
+        search_roots.append(git_root)
+
+    for root in search_roots:
+        runtime_dir = root / ".runtime"
+        if runtime_dir.is_dir():
+            matches = sorted(p for p in runtime_dir.glob("triad*.profile.json") if p.is_file())
+            if len(matches) == 1:
+                return matches[0].resolve(), "repo-runtime"
+        dot_triad = root / ".triad" / "profile.json"
+        if dot_triad.is_file():
+            return dot_triad.resolve(), "repo-dot-triad"
+
+    env_default = os.environ.get("TRIAD_DEFAULT_PROFILE", "").strip()
+    if env_default:
+        cand = pathlib.Path(env_default).expanduser().resolve()
+        if cand.is_file():
+            return cand, "global-default"
+
+    resolved_home = pathlib.Path(home).expanduser().resolve() if home else pathlib.Path.home().resolve()
+    global_default = resolved_home / ".config" / "triad" / "default.profile.json"
+    if global_default.is_file():
+        return global_default.resolve(), "global-default"
+
+    return None, "core-defaults"
+
+
 def resolve_profile(
     profile_arg: str | pathlib.Path | None,
     workdir: str | pathlib.Path = ".",
+    *,
+    home: str | pathlib.Path | None = None,
 ) -> tuple[dict[str, Any], str, pathlib.Path | None]:
     """Resolve an explicit profile path, `--profile auto` in-memory discovery,
-    a repo's `.triad/profile.json`, or core defaults.
+    repo-local `.runtime/triad*.profile.json` or `.triad/profile.json`,
+    global `~/.config/triad/default.profile.json`, or core defaults.
     """
-    if profile_arg is not None and str(profile_arg).strip().lower() == "auto":
+    prof_path, source = resolve_profile_path(profile_arg, workdir, home=home)
+    if source == "auto-discovered":
         return _auto_profile.discover_profile(workdir), "auto-discovered", pathlib.Path(workdir).resolve()
-    if profile_arg:
-        p = pathlib.Path(profile_arg)
-        return load_profile(p), "explicit", p.resolve().parent
-    dot_triad = pathlib.Path(workdir).resolve() / ".triad" / "profile.json"
-    if dot_triad.is_file():
-        return load_profile(dot_triad), "repo-dot-triad", dot_triad.parent
+    if prof_path is not None:
+        return load_profile(prof_path), source, prof_path.parent
     return {}, "core-defaults", None
 
 
@@ -1828,6 +1900,53 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
     return 0
 
 
+def _strip_leading_dashdash(args: list[str]) -> list[str]:
+    return args[1:] if args[:1] == ["--"] else list(args)
+
+
+def _cmd_diff_guard(args: argparse.Namespace) -> int:
+    try:
+        from core import diff_guard as _diff_guard
+    except ImportError:
+        import diff_guard as _diff_guard  # type: ignore[no-redef]
+    return int(_diff_guard.main(_strip_leading_dashdash(args.extra)))
+
+
+def _cmd_contact_sheet(args: argparse.Namespace) -> int:
+    try:
+        from core import make_contact_sheet as _contact_sheet
+    except ImportError:
+        import make_contact_sheet as _contact_sheet  # type: ignore[no-redef]
+    return int(_contact_sheet.main(_strip_leading_dashdash(args.extra)))
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    try:
+        from core import install_global as _install_global
+    except ImportError:
+        import install_global as _install_global  # type: ignore[no-redef]
+    report = _install_global.doctor_report(
+        workdir=pathlib.Path(args.workdir),
+        home=pathlib.Path(args.home) if args.home else None,
+    )
+    print(json.dumps(report, indent=2))
+    if args.strict:
+        skills_ok = all(
+            v["exists"] and not v["is_symlink"] for v in report["skills"].values()
+        )
+        ok = bool(report["triad_root_exists"] and report["default_profile_exists"] and skills_ok)
+        return 0 if ok else 1
+    return 0 if report["triad_root_exists"] else 1
+
+
+def _cmd_install_global(args: argparse.Namespace) -> int:
+    try:
+        from core import install_global as _install_global
+    except ImportError:
+        import install_global as _install_global  # type: ignore[no-redef]
+    return int(_install_global.main(_strip_leading_dashdash(args.extra)))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="triad", description="TRIAD-Orchestration model-agnostic CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1898,7 +2017,52 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--ledger", required=True)
     pl.set_defaults(func=_cmd_ledger)
 
-    parsed = ap.parse_args(argv)
+    pdg = sub.add_parser(
+        "diff-guard",
+        add_help=False,
+        help="Run universal Pass 2 Git/protected-path/hash verifier (forwards flags to core/diff_guard.py)",
+    )
+    pdg.add_argument("extra", nargs=argparse.REMAINDER)
+    pdg.set_defaults(func=_cmd_diff_guard)
+
+    pcs = sub.add_parser(
+        "contact-sheet",
+        add_help=False,
+        help="Build resized neutral views & 1-turn contact sheet (forwards flags to core/make_contact_sheet.py)",
+    )
+    pcs.add_argument("extra", nargs=argparse.REMAINDER)
+    pcs.set_defaults(func=_cmd_contact_sheet)
+
+    pdoc = sub.add_parser("doctor", help="Inspect global TRIAD setup, profile resolution, engines, and skills")
+    pdoc.add_argument("--workdir", default=".", help="Working directory for profile resolution check")
+    pdoc.add_argument("--home", default=None, help="Override home directory for global setup check")
+    pdoc.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero unless default profile and all physical skill copies are installed",
+    )
+    pdoc.set_defaults(func=_cmd_doctor)
+
+    pig = sub.add_parser(
+        "install-global",
+        add_help=False,
+        help="Install TRIAD globally (physical skills, CLI shim, default profile; forwards flags to core/install_global.py)",
+    )
+    pig.add_argument("extra", nargs=argparse.REMAINDER)
+    pig.set_defaults(func=_cmd_install_global)
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv:
+        forward_cmd = raw_argv[0]
+        forward_rest = _strip_leading_dashdash(raw_argv[1:])
+        if forward_cmd == "diff-guard":
+            return _cmd_diff_guard(argparse.Namespace(extra=forward_rest))
+        if forward_cmd == "contact-sheet":
+            return _cmd_contact_sheet(argparse.Namespace(extra=forward_rest))
+        if forward_cmd == "install-global":
+            return _cmd_install_global(argparse.Namespace(extra=forward_rest))
+
+    parsed = ap.parse_args(raw_argv)
     return int(parsed.func(parsed))
 
 

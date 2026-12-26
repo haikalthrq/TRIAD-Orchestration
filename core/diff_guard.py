@@ -18,9 +18,9 @@ import sys
 from typing import Any
 
 try:
-    from core import auto_profile as _auto_profile
+    from core import orchestrator as _orchestrator
 except ImportError:
-    import auto_profile as _auto_profile  # type: ignore[no-redef]
+    import orchestrator as _orchestrator  # type: ignore[no-redef]
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -160,7 +160,15 @@ def run_diff_guard(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Universal Pass 2 Git/protected-path/hash verifier.")
     ap.add_argument("--repo", default=".", help="Path to target Git repository")
-    ap.add_argument("--profile", default=None, help="Optional profile.json path, 'auto' for on-the-fly discovery, or omit to auto-load <repo>/.triad/profile.json")
+    ap.add_argument(
+        "--profile",
+        default=None,
+        help=(
+            "Optional profile.json path, 'auto' for on-the-fly discovery, or omit to auto-load "
+            "$TRIAD_PROFILE, <repo>/.runtime/triad*.profile.json, <repo>/.triad/profile.json, "
+            "or ~/.config/triad/default.profile.json"
+        ),
+    )
     ap.add_argument("--expected-head", default=None, help="Fail if HEAD does not match this SHA")
     ap.add_argument("--base-ref", default="HEAD", help="Optional commit/branch ref for committed diff check")
     ap.add_argument("--hash-files", nargs="*", default=[], help="Extra repo-relative files to SHA-256 hash")
@@ -169,14 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     repo_path = pathlib.Path(args.repo).resolve()
-    if args.profile and args.profile.strip().lower() == "auto":
-        prof = _auto_profile.discover_profile(repo_path)
-    elif args.profile:
-        prof = json.loads(pathlib.Path(args.profile).read_text(encoding="utf-8"))
-    elif (repo_path / ".triad" / "profile.json").is_file():
-        prof = json.loads((repo_path / ".triad" / "profile.json").read_text(encoding="utf-8"))
-    else:
-        prof = {}
+    prof, _, _ = _orchestrator.resolve_profile(args.profile, repo_path)
 
     res = run_diff_guard(
         repo_path,
