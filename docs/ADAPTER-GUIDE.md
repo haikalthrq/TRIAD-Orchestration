@@ -35,7 +35,13 @@ adapters/<adapter-name>/
   "name": "my-stack-adapter",
   "description": "Short description of target workflow",
   "builder": {
+    "engine": "claude",
     "default_model": "claude-opus-5-6",
+    "models": {
+      "claude": "claude-opus-5-6",
+      "codex": "gpt-6.3-astra",
+      "agy": "gemini-4-neon-high"
+    },
     "mcp_config": "mcp.example.json",
     "strict_mcp": true,
     "no_chrome": true,
@@ -44,8 +50,15 @@ adapters/<adapter-name>/
     "disallowed_tools": []
   },
   "reviewer": {
+    "engine": "codex",
     "default_model": "gpt-6.3-astra",
-    "max_images": 6
+    "models": {
+      "codex": "gpt-6.3-astra",
+      "claude": "claude-opus-5-6",
+      "agy": "gemini-4-neon-high"
+    },
+    "max_images": 6,
+    "ephemeral": true
   },
   "workflow": {
     "visual_pass_applicable": false,
@@ -69,6 +82,8 @@ adapters/<adapter-name>/
 
 > **Tip on `effort_signals`:** `core/orchestrator.py` automatically strips URLs, file paths, and dotted hierarchy paths before matching signals so directory names never cause false `medium`/`high` triggers. Prefer specific domain regexes (`\bword\b`).
 
+> **Tip on role-swapping (`--engine claude | codex | agy`):** When overriding `--engine` without `--model`, `core/orchestrator.py` checks `models[engine]` first and falls back to `DEFAULT_ENGINE_MODELS[engine]` so a model slug from one engine never leaks into another. Using `--engine agy` requires the Antigravity CLI (`agy`) installed and authenticated on `PATH`. Pass `--no-ephemeral` when you want local session-based telemetry tools to persist Codex or Claude Reviewer session records.
+
 ---
 
 ## Contributing a New Adapter (e.g., `web-frontend`)
@@ -76,7 +91,7 @@ adapters/<adapter-name>/
 1. Branch from `main`: `git checkout -b feat/adapter-<name>`
 2. Create `adapters/<name>/` with `README.md`, `profile.json`, and any generic read-only verifier script (strictly **zero** private repo paths, API keys, credentials, or proprietary assets).
 3. Add at least one automated test in `tests/test_triad.py` validating:
-   - `profile.json` parses cleanly and passes `build_claude_command` / `build_codex_command` dry-runs,
+   - `profile.json` parses cleanly and passes `core/orchestrator.py` dry-runs for its target engines,
    - `classify_effort` routes representative `low`, `medium`, and `high` prompts for your domain accurately,
    - `diff_guard.py` handles your `guards` cleanly on a temporary Git repo.
 4. Run `python -m unittest discover -s tests -v` and confirm `0` failures before opening a PR.

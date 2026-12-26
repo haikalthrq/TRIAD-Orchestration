@@ -887,6 +887,255 @@ class TestAutoProfileAndInit(unittest.TestCase):
         self.assertIn("tests/test_triad.py", prof["discovery"]["evidence"])
 
 
+class TestMultiEngineRoleSwapping(unittest.TestCase):
+    def test_resolve_engine_model_prevents_cross_engine_leak(self) -> None:
+        cfg_claude_default = {"default_model": "claude-opus-5-6"}
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_claude_default, "claude", default_engine="claude"),
+            "claude-opus-5-6",
+        )
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_claude_default, "codex", default_engine="claude"),
+            "gpt-6.3-astra",
+        )
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_claude_default, "agy", default_engine="claude"),
+            "gemini-4-neon-high",
+        )
+
+        cfg_with_map = {
+            "engine": "codex",
+            "default_model": "gpt-6.2-sol",
+            "models": {"codex": "gpt-6.3-astra", "claude": "claude-sonnet-4-6", "agy": "gemini-4-carbon-high"},
+        }
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_with_map, "claude", default_engine="claude"),
+            "claude-sonnet-4-6",
+        )
+        self.assertEqual(
+            orchestrator.resolve_engine_model("custom-model", cfg_with_map, "agy", default_engine="claude"),
+            "custom-model",
+        )
+
+    def test_claude_reviewer_isolation_and_image_guards(self) -> None:
+        cmd_vis = orchestrator.build_claude_reviewer_command(
+            model="claude-opus-5-6",
+            effort="low",
+            pass_kind="visual",
+            images=["v1.jpg", "v2.jpg"],
+            max_images=6,
+            ephemeral=True,
+            claude_exe="claude",
+        )
+        self.assertIn("--safe-mode", cmd_vis)
+        self.assertIn("--strict-mcp-config", cmd_vis)
+        self.assertIn("--permission-mode", cmd_vis)
+        self.assertEqual(cmd_vis[cmd_vis.index("--permission-mode") + 1], "plan")
+        self.assertIn("--permission-prompts", cmd_vis)
+        self.assertEqual(cmd_vis[cmd_vis.index("--permission-prompts") + 1], "none")
+        self.assertIn("--no-session-persistence", cmd_vis)
+        self.assertNotIn("Bash", cmd_vis[cmd_vis.index("--allowedTools") + 1].split(","))
+        self.assertIn("Bash", cmd_vis[cmd_vis.index("--disallowedTools") + 1].split(","))
+        self.assertIn("Edit", cmd_vis[cmd_vis.index("--disallowedTools") + 1].split(","))
+        self.assertIn("Write", cmd_vis[cmd_vis.index("--disallowedTools") + 1].split(","))
+
+        cmd_bin = orchestrator.build_claude_reviewer_command(
+            model="claude-opus-5-6",
+            effort="medium",
+            pass_kind="binary",
+            images=[],
+            ephemeral=False,
+            claude_exe="claude",
+        )
+        self.assertNotIn("--no-session-persistence", cmd_bin)
+        self.assertIn("Bash", cmd_bin[cmd_bin.index("--allowedTools") + 1].split(","))
+        self.assertIn("Write", cmd_bin[cmd_bin.index("--disallowedTools") + 1].split(","))
+
+        with self.assertRaises(ValueError):
+            orchestrator.build_claude_reviewer_command(
+                model="claude-opus-5-6", effort="low", pass_kind="visual",
+                images=[f"{i}.jpg" for i in range(7)], max_images=6,
+            )
+        with self.assertRaises(ValueError):
+            orchestrator.build_claude_reviewer_command(
+                model="claude-opus-5-6", effort="low", pass_kind="binary", images=["v1.jpg"],
+            )
+
+    def test_codex_builder_and_ephemeral_toggle(self) -> None:
+        cmd_eph = orchestrator.build_codex_builder_command(
+            model="gpt-6.3-astra",
+            effort="medium",
+            workdir="/tmp/repo",
+            out_md="/tmp/out.md",
+            ignore_user_config=True,
+            ephemeral=True,
+            is_windows=True,
+            codex_exe="codex",
+        )
+        self.assertIn("--ignore-user-config", cmd_eph)
+        self.assertIn('approval_policy="never"', cmd_eph)
+        self.assertIn('windows.sandbox="unelevated"', cmd_eph)
+        self.assertIn("workspace-write", cmd_eph)
+        self.assertIn("--ephemeral", cmd_eph)
+
+        cmd_persist = orchestrator.build_codex_builder_command(
+            model="gpt-6.3-astra",
+            effort="low",
+            workdir="/tmp/repo",
+            out_md="/tmp/out.md",
+            ignore_user_config=False,
+            ephemeral=False,
+            is_windows=False,
+            codex_exe="codex",
+        )
+        self.assertNotIn("--ignore-user-config", cmd_persist)
+        self.assertNotIn('windows.sandbox="unelevated"', cmd_persist)
+        self.assertNotIn("--ephemeral", cmd_persist)
+
+    def test_agy_builder_and_reviewer_commands(self) -> None:
+        cmd_b = orchestrator.build_agy_command(
+            model="gemini-4-neon-high",
+            effort="medium",
+            mode="accept-edits",
+            sandbox=True,
+            disable_slash_commands=True,
+            no_server=True,
+            agy_exe="agy",
+        )
+        self.assertNotIn("-p", cmd_b)
+        self.assertEqual(cmd_b[cmd_b.index("--input-format") + 1], "stream-json")
+        self.assertEqual(cmd_b[cmd_b.index("--output-format") + 1], "stream-json")
+        self.assertEqual(cmd_b[cmd_b.index("--mode") + 1], "accept-edits")
+        self.assertIn("--disable-slash-commands", cmd_b)
+        self.assertIn("--no-server", cmd_b)
+        self.assertIn("--sandbox", cmd_b)
+        self.assertNotIn("--dangerously-skip-permissions", cmd_b)
+
+        cmd_r = orchestrator.build_agy_reviewer_command(
+            model="gemini-4-neon-high",
+            effort="low",
+            pass_kind="visual",
+            settings_path="/tmp/ro.settings.json",
+            images=["a.jpg"],
+            max_images=6,
+            agy_exe="agy",
+        )
+        self.assertEqual(cmd_r[cmd_r.index("--mode") + 1], "plan")
+        self.assertEqual(cmd_r[cmd_r.index("--settings") + 1], "/tmp/ro.settings.json")
+        self.assertNotIn("--dangerously-skip-permissions", cmd_r)
+
+        vis_deny = orchestrator.build_agy_readonly_settings("visual")["permissions"]["deny"]
+        bin_deny = orchestrator.build_agy_readonly_settings("binary")["permissions"]["deny"]
+        self.assertIn("write_file(*)", vis_deny)
+        self.assertIn("mcp(*)", vis_deny)
+        self.assertIn("command(*)", vis_deny)
+        self.assertIn("write_file(*)", bin_deny)
+        self.assertNotIn("command(*)", bin_deny)
+
+        with self.assertRaises(ValueError):
+            orchestrator.build_agy_reviewer_command(
+                model="gemini-4-neon-high", effort="low", pass_kind="binary",
+                settings_path="ro.json", images=["a.jpg"],
+            )
+
+    def test_parse_agy_stream_success_and_error(self) -> None:
+        lines = [
+            json.dumps({"event": "init", "conversation_id": "cid-1", "init": {"cwd": "/repo", "tools": ["read_file", "run_command"], "permission_mode": "request-review", "model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "save_place"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "save_place"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "cid-1", "status": "SUCCESS", "response": "AUDIT OK", "num_turns": 2, "duration_seconds": 4.2, "usage": {"input_tokens": 1200, "output_tokens": 300, "thinking_tokens": 100, "cache_read_tokens": 500, "total_tokens": 1500}}}),
+        ]
+        parsed = orchestrator.parse_agy_stream("\n".join(lines).encode("utf-8"))
+        self.assertEqual(parsed["init"]["tools"], 2)
+        self.assertEqual(parsed["tool_calls"], 2)
+        self.assertEqual(parsed["save_calls"], 1)
+        self.assertEqual(parsed["tokens"], 1500)
+        self.assertFalse(parsed["result"]["is_error"])
+        self.assertEqual(parsed["result"]["result"], "AUDIT OK")
+
+        err_raw = json.dumps({"event": "result", "result": {"status": "ERROR", "response": "", "error": "invalid model"}}).encode("utf-8")
+        err_parsed = orchestrator.parse_agy_stream(err_raw)
+        self.assertTrue(err_parsed["result"]["is_error"])
+        self.assertEqual(err_parsed["result"]["error"], "invalid model")
+
+    def test_all_six_role_engine_cli_dry_runs(self) -> None:
+        prof_path = REPO_ROOT / "examples/generic-code-repo/profile.json"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            brief = tdp / "brief.md"
+            brief.write_text("Micro-fix typo in README docs.", encoding="utf-8")
+            out_dir = tdp / "runs"
+
+            # Builder x (claude, codex, agy)
+            for eng, expected_model, expected_flag in (
+                ("claude", "claude-opus-5-6", "--strict-mcp-config"),
+                ("codex", "gpt-6.3-astra", "workspace-write"),
+                ("agy", "gemini-4-neon-high", "accept-edits"),
+            ):
+                p = subprocess.run(
+                    [
+                        sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                        "builder", "--prompt", str(brief), "--out-dir", str(out_dir),
+                        "--profile", str(prof_path), "--engine", eng, "--dry-run",
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+                )
+                plan = json.loads(p.stdout)
+                self.assertEqual(plan["engine"], eng)
+                self.assertEqual(plan["model"], expected_model)
+                self.assertIn(expected_flag, plan["command"])
+
+            # Reviewer x (codex, claude, agy) for visual & binary
+            for eng, expected_model in (
+                ("codex", "gpt-6.3-astra"),
+                ("claude", "claude-opus-5-6"),
+                ("agy", "gemini-4-neon-high"),
+            ):
+                pv = subprocess.run(
+                    [
+                        sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                        "reviewer", "--prompt", str(brief), "--out-dir", str(out_dir),
+                        "--pass", "visual", "--images", "view_01.jpg",
+                        "--profile", str(prof_path), "--engine", eng, "--dry-run",
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+                )
+                plan_v = json.loads(pv.stdout)
+                self.assertEqual(plan_v["engine"], eng)
+                self.assertEqual(plan_v["model"], expected_model)
+                self.assertEqual(plan_v["image_count"], 1)
+                if eng in ("claude", "agy"):
+                    self.assertEqual(plan_v["image_delivery"], "prompt_read_tool")
+
+                pb = subprocess.run(
+                    [
+                        sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                        "reviewer", "--prompt", str(brief), "--out-dir", str(out_dir),
+                        "--pass", "binary",
+                        "--profile", str(prof_path), "--engine", eng, "--dry-run",
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+                )
+                plan_b = json.loads(pb.stdout)
+                self.assertEqual(plan_b["engine"], eng)
+                self.assertEqual(plan_b["image_count"], 0)
+
+            # --no-ephemeral disables --ephemeral on codex reviewer
+            p_ne = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--prompt", str(brief), "--out-dir", str(out_dir),
+                    "--pass", "binary", "--profile", str(prof_path),
+                    "--engine", "codex", "--no-ephemeral", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_ne = json.loads(p_ne.stdout)
+            self.assertFalse(plan_ne["ephemeral"])
+            self.assertNotIn("--ephemeral", plan_ne["command"])
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         forbidden_tokens = ("AntaresR4ContractorsYard", "antares-bergun", "C:\\Users\\Haikal", "gho_")

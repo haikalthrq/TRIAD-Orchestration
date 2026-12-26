@@ -662,6 +662,7 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
 
     # Base builder/reviewer defaults (inherit verified adapter when single-stack match)
     builder_cfg: dict[str, Any] = {
+        "engine": "claude",
         "default_model": "claude-opus-5-6",
         "mcp_config": None,
         "strict_mcp": True,
@@ -671,6 +672,7 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
         "disallowed_tools": list(DEFAULT_CODE_DISALLOWED_TOOLS),
     }
     reviewer_cfg: dict[str, Any] = {
+        "engine": "codex",
         "default_model": "gpt-6.3-astra",
         "max_images": 6,
     }
@@ -684,6 +686,8 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
         if rbx_adapter:
             builder_cfg = dict(rbx_adapter.get("builder", builder_cfg))
             reviewer_cfg = dict(rbx_adapter.get("reviewer", reviewer_cfg))
+    builder_cfg.setdefault("engine", "claude")
+    reviewer_cfg.setdefault("engine", "codex")
 
     all_evidence = _dedupe([e for d in detections for e in d["evidence"]])
     all_cmds = _dedupe([c for d in detections for c in d["commands"]])

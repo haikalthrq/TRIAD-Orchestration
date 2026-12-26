@@ -8,9 +8,9 @@ A domain-agnostic, model-agnostic multi-agent operating protocol separating **co
 
 | Role | Responsibility | Boundaries |
 | :--- | :--- | :--- |
-| **Orchestrator** | Scopes short sessions, creates backups, builds read-only Factual Context Indexes, captures neutral visual evidence, executes zero-taste deterministic mechanical fixes, relays unfiltered verdicts | Never micromanages Builder recipes; never steers Reviewer conclusions; never holds write lock concurrently with Builder |
-| **Builder (Executor CLI)** | Full autonomous creative & engineering ownership over scoped changes, self-verification, and saving work | Single-writer lock; stripped of unused MCP tools, slash commands, skills, and browser/cloud deploy actions not required for the pass |
-| **Independent Reviewer (Reviewer CLI)** | Adversarial visual & technical QA against ground-truth references, invariants, and artifacts | Physically isolated (`--ignore-user-config`, `-s read-only --ephemeral`, zero write/MCP access, zero shared Builder conversation context) |
+| **Orchestrator** | Scopes short sessions, creates backups, builds read-only Factual Context Indexes, captures neutral visual evidence, executes zero-taste deterministic mechanical fixes, relays unfiltered verdicts (can run inside Antigravity, Claude Code, Codex, or any host agent) | Never micromanages Builder recipes; never steers Reviewer conclusions; never holds write lock concurrently with Builder |
+| **Builder (Executor CLI)** | Full autonomous creative & engineering ownership over scoped changes, self-verification, and saving work (`--engine claude \| codex \| agy`) | Single-writer lock; stripped of unused MCP tools, slash commands, skills, and browser/cloud deploy actions not required for the pass |
+| **Independent Reviewer (Reviewer CLI)** | Adversarial visual & technical QA against ground-truth references, invariants, and artifacts (`--engine codex \| claude \| agy`) | Physically isolated read-only mode (zero write/MCP access, zero shared Builder conversation context, ephemeral by default) |
 
 ---
 
@@ -51,18 +51,17 @@ Mixing visual/UX critique and deep technical/binary audits into one Reviewer cal
 
 ## Rule 4 — Mechanically Enforced CLI Isolation (Model-Agnostic)
 
-Never rely on prose instructions alone to prevent token bloat or accidental tool use. Enforce boundaries via `core/orchestrator.py`:
+Never rely on prose instructions alone to prevent token bloat or accidental tool use. Enforce boundaries via `core/orchestrator.py` across all 6 `(role, engine)` pairs (`--engine claude | codex | agy`):
 
-- **Builder CLI (`claude -p`):**
-  - `--strict-mcp-config` with a minimal task-only MCP config JSON
-  - `--no-chrome` and `--disable-slash-commands` (eliminates 100+ slash command & skill definitions from every turn)
-  - Explicit `--allowedTools` and `--disallowedTools` stripping all unused MCP tools and destructive/publish endpoints
-  - Adaptive `--effort` (`low` / `medium` / `high`) without artificial USD hard caps that could terminate a pass mid-save
-- **Reviewer CLI (`codex exec`):**
-  - `--ignore-user-config` (physically eliminates all user MCP servers, plugins, and Stop hooks)
-  - `-c approval_policy="never"` (and `-c windows.sandbox="unelevated"` on Windows so read-only local verifiers run cleanly)
-  - `-s read-only --ephemeral`
-  - Hard Pass 1 image cap (`<= 8`) and Pass 2 zero-image enforcement
+| Role | `claude` | `codex` | `agy` (Antigravity CLI) |
+| :--- | :--- | :--- | :--- |
+| **Builder** *(default: `claude`)* | `-p`, `--strict-mcp-config`, `--no-chrome`, `--disable-slash-commands`, explicit `--allowedTools`/`--disallowedTools`, adaptive `--effort` | `exec`, optional `--ignore-user-config`, `-c approval_policy="never"`, `-s workspace-write`, Windows `unelevated` sandbox, `--ephemeral` by default (`--no-ephemeral` to persist sessions) | `--input-format stream-json --output-format stream-json` (no `-p`), `--mode accept-edits`, `--disable-slash-commands`, `--no-server`, `--sandbox` |
+| **Reviewer** *(default: `codex`)* | `--safe-mode`, `--strict-mcp-config`, `--permission-mode plan`, `--permission-prompts none`, `--no-chrome`, `--disable-slash-commands`, `--no-session-persistence` (unless `--no-ephemeral`); Pass 1 blocks `Bash` & writes, reads neutral image paths via `Read` | `--ignore-user-config`, `-c approval_policy="never"`, Windows `unelevated` sandbox, `-s read-only`, `--ephemeral` (unless `--no-ephemeral`); native `-i` images on Pass 1, zero images on Pass 2 | `--input-format stream-json --output-format stream-json`, `--mode plan`, `--sandbox`, `--disable-slash-commands`, `--no-server`, ephemeral `--settings` denying `write_file(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)` (+ `command(*)` on Pass 1); reads neutral image paths via `read_file` |
+
+- **No artificial USD hard caps:** Never pass `--max-budget-usd` that could terminate a Builder session mid-save.
+- **Session persistence opt-in (`--no-ephemeral`):** Ephemeral mode keeps Reviewer runs strictly isolated and avoids cluttering local session stores. Pass `--no-ephemeral` when you intentionally want session-based local usage trackers to record Codex or Claude Reviewer runs.
+- **Prerequisite for `--engine agy`:** Requires the Antigravity CLI (`agy`) installed and authenticated on `PATH` (or `TRIAD_AGY_EXE` set).
+- **Hard image guards on all engines:** Pass 1 enforces `1 <= images <= max_images` (`<= 8` default); Pass 2 forbids images (`0`).
 
 ---
 
@@ -78,4 +77,5 @@ LLM CLI cost scales **quadratically `O(N²)`** with session length when screensh
 3. **Zero-Taste Mechanical Offload:** Execute deterministic mechanical housekeeping (backups, hash checks, reparenting, single numeric offsets, renaming) directly in Orchestrator scripts (`$0` Builder quota).
 4. **1-Turn Contact Sheets:** Orchestrator verifies capture framing via 1 `contact_sheet.jpg` read instead of reading N individual screenshots sequentially.
 5. **Anti-Ping-Pong Escalation:** Cap visual critic iterations at 1–2 passes; once structural defects are closed and only subjective taste remains, escalate directly to the human Owner.
-6. **Transparent Telemetry:** Append every run to a JSONL ledger (`--ledger`) to verify real cost/token/duration efficiency.
+6. **Orchestrator Session Hygiene:** Even when TRIAD cuts Orchestrator turns by `36–44%`, keeping the Orchestrator inside one marathon thread causes cumulative `cache_read_tokens` per turn to grow linearly (`2–3×+`), offsetting turn-count savings on raw tokens. Compact (`/compact`) or start a fresh Orchestrator chat with a concise handoff every 1–2 cycles to keep context under `~150k–200k` tokens/turn.
+7. **Transparent Telemetry:** Append every run to a JSONL ledger (`--ledger`) to verify real cost/token/duration efficiency.

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""TRIAD-Orchestration — Model-agnostic, usage-optimized Tri-Agent CLI engine.
+"""TRIAD-Orchestration — Model-agnostic, engine-swappable, usage-optimized Tri-Agent CLI engine.
 
-Roles:
+Roles (any host agent can act as Orchestrator; Builder & Reviewer support --engine claude|codex|agy):
   - Orchestrator : coordinates, isolates briefs, captures neutral evidence, runs zero-taste mechanical tasks
-  - Builder CLI  : autonomous execution (Claude Code CLI, any model) with strict MCP/tool trimming & adaptive effort
-  - Reviewer CLI : isolated adversarial QA (Codex CLI, any model) with --ignore-user-config (0 user MCPs/plugins/hooks)
+  - Builder CLI  : autonomous execution (Claude Code, Codex, or Antigravity CLI) with strict isolation & adaptive effort
+  - Reviewer CLI : isolated adversarial QA (Codex, Claude Code, or Antigravity CLI) with read-only & 2-pass enforcement
 
 Zero external dependencies beyond Python 3.10+ standard library.
 """
@@ -76,6 +76,72 @@ DEFAULT_LOW_PATTERNS = [
     r"\bcurb\b",
     r"\blabel\b",
 ]
+
+SUPPORTED_ENGINES = ("claude", "codex", "agy")
+
+DEFAULT_ENGINE_MODELS = {
+    "claude": "claude-opus-5-6",
+    "codex": "gpt-6.3-astra",
+    "agy": "gemini-4-neon-high",
+}
+
+
+def resolve_engine_model(
+    cli_model: str | None,
+    role_cfg: dict[str, Any],
+    engine: str,
+    default_engine: str,
+) -> str:
+    """Resolve model ID for the selected engine without leaking another engine's model name."""
+    if cli_model:
+        return cli_model
+    models_map = role_cfg.get("models")
+    if isinstance(models_map, dict) and models_map.get(engine):
+        return str(models_map[engine])
+    configured_engine = str(role_cfg.get("engine") or default_engine)
+    if engine == configured_engine and role_cfg.get("default_model"):
+        return str(role_cfg["default_model"])
+    return DEFAULT_ENGINE_MODELS[engine]
+
+
+def validate_reviewer_images(
+    pass_kind: str,
+    images: list[str] | None,
+    max_images: int = 8,
+) -> list[str]:
+    imgs = list(images or [])
+    if pass_kind == "visual":
+        if not imgs:
+            raise ValueError("Pass 'visual' requires at least 1 image")
+        if len(imgs) > max_images:
+            raise ValueError(f"Pass 'visual' enforces max {max_images} images (got {len(imgs)})")
+    elif pass_kind == "binary":
+        if imgs:
+            raise ValueError("Pass 'binary' must not attach images (keep visual & technical passes strictly separated)")
+    else:
+        raise ValueError(f"Invalid pass_kind: {pass_kind}")
+    return imgs
+
+
+def format_image_read_appendix(images: list[str], tool_name: str) -> str:
+    """List neutral image paths explicitly for engines that inspect images via a file-read tool."""
+    lines = [
+        "NEUTRAL VISUAL INPUTS:",
+        f"Inspect EVERY image below using `{tool_name}` before writing your Pass 1 visual audit:",
+    ]
+    for img in images:
+        resolved = str(pathlib.Path(img).resolve())
+        lines.append(f"- {resolved}")
+    return "\n".join(lines)
+
+
+def build_agy_readonly_settings(pass_kind: str) -> dict[str, Any]:
+    """Build ephemeral Antigravity CLI permission overrides denying mutations, MCPs, and web access."""
+    deny = ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
+    if pass_kind == "visual":
+        deny.append("command(*)")
+    return {"permissions": {"deny": deny}}
+
 
 @dataclasses.dataclass
 class EffortDecision:
@@ -279,6 +345,64 @@ def parse_codex_log(raw: bytes, out_md_path: pathlib.Path | None = None) -> dict
     }
 
 
+def parse_agy_stream(raw: bytes) -> dict[str, Any]:
+    """Parse NDJSON output emitted by `agy --output-format stream-json`."""
+    txt = decode_cli_log(raw)
+    init_info: dict[str, Any] = {}
+    result_info: dict[str, Any] = {}
+    usage: dict[str, Any] = {}
+    tool_calls = 0
+    save_calls = 0
+
+    for line in txt.splitlines():
+        s = line.strip().lstrip("\ufeff")
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        ev = obj.get("event")
+        if ev == "init":
+            payload = obj.get("init") or {}
+            init_info = {
+                "cwd": payload.get("cwd"),
+                "tools": len(payload.get("tools", [])),
+                "permission_mode": payload.get("permission_mode"),
+                "model": payload.get("model"),
+                "agent": payload.get("agent"),
+            }
+        elif ev == "step_update":
+            su = obj.get("step_update") or {}
+            if su.get("step_type") == "tool" and su.get("state") == "DONE":
+                tool_calls += 1
+                tname = str(su.get("tool_name") or (su.get("tool_info") or {}).get("name") or "")
+                if "save" in tname.lower():
+                    save_calls += 1
+        elif ev == "result":
+            res = obj.get("result") or {}
+            status = str(res.get("status") or "")
+            usage = dict(res.get("usage") or {})
+            result_info = {
+                "conversation_id": res.get("conversation_id"),
+                "status": status,
+                "is_error": status != "SUCCESS",
+                "turns": res.get("num_turns"),
+                "duration_seconds": res.get("duration_seconds"),
+                "error": res.get("error"),
+                "result": res.get("response", ""),
+            }
+
+    return {
+        "init": init_info,
+        "result": result_info,
+        "tool_calls": tool_calls,
+        "save_calls": save_calls,
+        "tokens": usage.get("total_tokens"),
+        "usage": usage,
+    }
+
+
 def resolve_executable(name: str, env_override: str = "") -> str:
     if env_override and os.environ.get(env_override):
         return os.environ[env_override]
@@ -294,6 +418,13 @@ def resolve_executable(name: str, env_override: str = "") -> str:
             cand = pathlib.Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd"
             if cand.exists():
                 return str(cand)
+        if name == "agy":
+            for cand in (
+                pathlib.Path.home() / ".local" / "bin" / "agy.exe",
+                pathlib.Path(os.environ.get("APPDATA", "")) / "npm" / "agy.cmd",
+            ):
+                if cand.exists():
+                    return str(cand)
     return name
 
 
@@ -307,6 +438,10 @@ def build_claude_command(
     strict_mcp: bool = True,
     no_chrome: bool = True,
     disable_slash_commands: bool = True,
+    safe_mode: bool = False,
+    permission_mode: str | None = None,
+    permission_prompts: str | None = None,
+    no_session_persistence: bool = False,
     claude_exe: str | None = None,
 ) -> list[str]:
     exe = claude_exe or resolve_executable("claude", "TRIAD_CLAUDE_EXE")
@@ -318,6 +453,14 @@ def build_claude_command(
         "--effort",
         effort,
     ]
+    if safe_mode:
+        cmd.append("--safe-mode")
+    if permission_mode:
+        cmd += ["--permission-mode", permission_mode]
+    if permission_prompts:
+        cmd += ["--permission-prompts", permission_prompts]
+    if no_session_persistence:
+        cmd.append("--no-session-persistence")
     if mcp_config:
         cmd += ["--mcp-config", mcp_config]
     if strict_mcp:
@@ -334,6 +477,41 @@ def build_claude_command(
     return cmd
 
 
+def build_claude_reviewer_command(
+    *,
+    model: str,
+    effort: str,
+    pass_kind: str,
+    images: list[str] | None = None,
+    max_images: int = 8,
+    ephemeral: bool = True,
+    claude_exe: str | None = None,
+) -> list[str]:
+    """Build strictly read-only, safe-mode Claude CLI Reviewer command."""
+    validate_reviewer_images(pass_kind, images, max_images)
+    if pass_kind == "visual":
+        allowed = ["Read", "Glob", "Grep"]
+        disallowed = ["Edit", "Write", "NotebookEdit", "Bash", "WebFetch", "WebSearch"]
+    else:
+        allowed = ["Read", "Glob", "Grep", "Bash"]
+        disallowed = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]
+    return build_claude_command(
+        model=model,
+        effort=effort,
+        mcp_config=None,
+        allowed_tools=allowed,
+        disallowed_tools=disallowed,
+        strict_mcp=True,
+        no_chrome=True,
+        disable_slash_commands=True,
+        safe_mode=True,
+        permission_mode="plan",
+        permission_prompts="none",
+        no_session_persistence=ephemeral,
+        claude_exe=claude_exe,
+    )
+
+
 def build_codex_command(
     *,
     model: str,
@@ -343,21 +521,11 @@ def build_codex_command(
     pass_kind: str,
     images: list[str] | None = None,
     max_images: int = 8,
+    ephemeral: bool = True,
     is_windows: bool | None = None,
     codex_exe: str | None = None,
 ) -> list[str]:
-    imgs = list(images or [])
-    if pass_kind == "visual":
-        if not imgs:
-            raise ValueError("Pass 'visual' requires at least 1 image")
-        if len(imgs) > max_images:
-            raise ValueError(f"Pass 'visual' enforces max {max_images} images (got {len(imgs)})")
-    elif pass_kind == "binary":
-        if imgs:
-            raise ValueError("Pass 'binary' must not attach images (keep visual & technical passes strictly separated)")
-    else:
-        raise ValueError(f"Invalid pass_kind: {pass_kind}")
-
+    imgs = validate_reviewer_images(pass_kind, images, max_images)
     exe = codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE")
     win = (platform.system() == "Windows") if is_windows is None else is_windows
     cmd = [
@@ -376,7 +544,10 @@ def build_codex_command(
     cmd += [
         "-s",
         "read-only",
-        "--ephemeral",
+    ]
+    if ephemeral:
+        cmd.append("--ephemeral")
+    cmd += [
         "-C",
         workdir,
         "-o",
@@ -386,6 +557,105 @@ def build_codex_command(
         cmd += ["-i", img]
     cmd.append("-")
     return cmd
+
+
+def build_codex_builder_command(
+    *,
+    model: str,
+    effort: str,
+    workdir: str,
+    out_md: str,
+    ignore_user_config: bool = True,
+    ephemeral: bool = True,
+    is_windows: bool | None = None,
+    codex_exe: str | None = None,
+) -> list[str]:
+    """Build writable Codex CLI Builder command (`-s workspace-write`)."""
+    exe = codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE")
+    win = (platform.system() == "Windows") if is_windows is None else is_windows
+    cmd = [exe, "exec"]
+    if ignore_user_config:
+        cmd.append("--ignore-user-config")
+    cmd += [
+        "-m",
+        model,
+        "--effort",
+        effort,
+        "-c",
+        'approval_policy="never"',
+    ]
+    if win:
+        cmd += ["-c", 'windows.sandbox="unelevated"']
+    cmd += ["-s", "workspace-write"]
+    if ephemeral:
+        cmd.append("--ephemeral")
+    cmd += ["-C", workdir, "-o", out_md, "-"]
+    return cmd
+
+
+def build_agy_command(
+    *,
+    model: str,
+    effort: str,
+    mode: str = "accept-edits",
+    sandbox: bool = True,
+    disable_slash_commands: bool = True,
+    no_server: bool = True,
+    settings_path: str | None = None,
+    skip_permissions: bool = False,
+    agy_exe: str | None = None,
+) -> list[str]:
+    """Build Antigravity CLI (`agy`) headless stream-json command (no `-p` when streaming stdin)."""
+    exe = agy_exe or resolve_executable("agy", "TRIAD_AGY_EXE")
+    cmd = [
+        exe,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--mode",
+        mode,
+    ]
+    if disable_slash_commands:
+        cmd.append("--disable-slash-commands")
+    if no_server:
+        cmd.append("--no-server")
+    if sandbox:
+        cmd.append("--sandbox")
+    if settings_path:
+        cmd += ["--settings", settings_path]
+    if skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
+    return cmd
+
+
+def build_agy_reviewer_command(
+    *,
+    model: str,
+    effort: str,
+    pass_kind: str,
+    settings_path: str,
+    images: list[str] | None = None,
+    max_images: int = 8,
+    agy_exe: str | None = None,
+) -> list[str]:
+    """Build strictly read-only Antigravity CLI Reviewer command (`--mode plan` + deny settings)."""
+    validate_reviewer_images(pass_kind, images, max_images)
+    return build_agy_command(
+        model=model,
+        effort=effort,
+        mode="plan",
+        sandbox=True,
+        disable_slash_commands=True,
+        no_server=True,
+        settings_path=settings_path,
+        skip_permissions=False,
+        agy_exe=agy_exe,
+    )
 
 
 def append_ledger(ledger_path: pathlib.Path, entry: dict[str, Any]) -> None:
@@ -421,6 +691,7 @@ def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
     return {
         "runs": runs,
         "total_cost_usd": round(total_cost, 6),
+        "total_tokens": total_tokens,
         "total_codex_tokens": total_tokens,
         "by_role": by_role,
     }
@@ -432,7 +703,10 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     prompt_path = pathlib.Path(args.prompt)
     prompt_text = prompt_path.read_text(encoding="utf-8")
 
-    model = args.model or bcfg.get("default_model", "claude-opus-5-6")
+    engine = str(args.engine or bcfg.get("engine") or "claude").strip().lower()
+    if engine not in SUPPORTED_ENGINES:
+        raise ValueError(f"Unsupported builder engine: {engine} (expected one of {SUPPORTED_ENGINES})")
+    model = resolve_engine_model(args.model, bcfg, engine, default_engine="claude")
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
@@ -467,69 +741,155 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 mcp_cfg = str(cand.resolve())
                 break
 
-    cmd = build_claude_command(
-        model=model,
-        effort=effort,
-        mcp_config=mcp_cfg,
-        allowed_tools=bcfg.get("allowed_tools"),
-        disallowed_tools=bcfg.get("disallowed_tools"),
-        strict_mcp=bool(bcfg.get("strict_mcp", True)),
-        no_chrome=bool(bcfg.get("no_chrome", True)),
-        disable_slash_commands=bool(bcfg.get("disable_slash_commands", True)),
-    )
+    out_dir = pathlib.Path(args.out_dir)
+    stream_log = out_dir / f"{args.run_name}_stream.log"
+    raw_log = out_dir / f"{args.run_name}_raw.log"
+    out_md = out_dir / f"{args.run_name}_out.md"
+    final_md = out_dir / f"{args.run_name}_final.md"
+
+    stdin_text = prompt_text
+    plan_extra: dict[str, Any] = {}
+    if engine == "claude":
+        cmd = build_claude_command(
+            model=model,
+            effort=effort,
+            mcp_config=mcp_cfg,
+            allowed_tools=bcfg.get("allowed_tools"),
+            disallowed_tools=bcfg.get("disallowed_tools"),
+            strict_mcp=bool(bcfg.get("strict_mcp", True)),
+            no_chrome=bool(bcfg.get("no_chrome", True)),
+            disable_slash_commands=bool(bcfg.get("disable_slash_commands", True)),
+            no_session_persistence=False,
+        )
+        plan_extra["disallowed_tools_count"] = len(bcfg.get("disallowed_tools", []))
+    elif engine == "codex":
+        ephemeral = (not args.no_ephemeral) and bool(bcfg.get("codex_ephemeral", True))
+        ignore_cfg = bool(bcfg.get("strict_mcp", True)) and not mcp_cfg
+        cmd = build_codex_builder_command(
+            model=model,
+            effort=effort,
+            workdir=args.workdir,
+            out_md=str(out_md),
+            ignore_user_config=ignore_cfg,
+            ephemeral=ephemeral,
+        )
+        plan_extra["sandbox"] = "workspace-write"
+        plan_extra["ignore_user_config"] = ignore_cfg
+        plan_extra["ephemeral"] = ephemeral
+        plan_extra["disallowed_tools_count"] = 0
+    else:  # agy
+        agy_mode = str(bcfg.get("agy_mode", "accept-edits"))
+        agy_settings = bcfg.get("agy_settings")
+        agy_skip = bool(bcfg.get("agy_skip_permissions", False))
+        cmd = build_agy_command(
+            model=model,
+            effort=effort,
+            mode=agy_mode,
+            sandbox=True,
+            disable_slash_commands=bool(bcfg.get("disable_slash_commands", True)),
+            no_server=True,
+            settings_path=str(agy_settings) if agy_settings else None,
+            skip_permissions=agy_skip,
+        )
+        stdin_text = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
+        plan_extra["agy_mode"] = agy_mode
+        plan_extra["sandbox"] = True
+        plan_extra["disallowed_tools_count"] = 0
 
     plan = {
         "role": "builder",
+        "engine": engine,
         "profile_source": prof_source,
         "model": model,
         "tier": args.tier,
         "effort": effort,
         "effort_reason": reason,
         "mixed_warning": mixed,
-        "disallowed_tools_count": len(bcfg.get("disallowed_tools", [])),
+        **plan_extra,
         "command": cmd,
     }
     if args.dry_run:
         print(json.dumps(plan, indent=2))
         return 0
 
-    out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stream_log = out_dir / f"{args.run_name}_stream.log"
-    final_md = out_dir / f"{args.run_name}_final.md"
-
     t0 = time.monotonic()
     proc = subprocess.run(
         cmd,
-        input=prompt_text.encode("utf-8"),
+        input=stdin_text.encode("utf-8"),
         cwd=args.workdir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         check=False,
     )
     dur = round(time.monotonic() - t0, 1)
-    stream_log.write_bytes(proc.stdout)
-    parsed = parse_claude_stream(proc.stdout)
-    res = parsed["result"]
-    if res.get("result"):
-        final_md.write_text(res["result"], encoding="utf-8")
 
-    summary = {
-        "role": "builder",
-        "run_name": args.run_name,
-        "model": model,
-        "effort": effort,
-        "rc": proc.returncode,
-        "duration_sec": dur,
-        "turns": res.get("turns"),
-        "tool_calls": parsed["tool_calls"],
-        "save_calls": parsed["save_calls"],
-        "cost_usd": res.get("cost_usd"),
-        "is_error": res.get("is_error"),
-        "slash_commands_loaded": parsed["init"].get("slash_commands"),
-        "skills_loaded": parsed["init"].get("skills"),
-        "final_md": str(final_md),
-    }
+    if engine == "claude":
+        stream_log.write_bytes(proc.stdout)
+        parsed = parse_claude_stream(proc.stdout)
+        res = parsed["result"]
+        if res.get("result"):
+            final_md.write_text(res["result"], encoding="utf-8")
+        summary = {
+            "role": "builder",
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "turns": res.get("turns"),
+            "tool_calls": parsed["tool_calls"],
+            "save_calls": parsed["save_calls"],
+            "cost_usd": res.get("cost_usd"),
+            "is_error": res.get("is_error"),
+            "slash_commands_loaded": parsed["init"].get("slash_commands"),
+            "skills_loaded": parsed["init"].get("skills"),
+            "final_md": str(final_md),
+        }
+    elif engine == "codex":
+        raw_log.write_bytes(proc.stdout)
+        parsed = parse_codex_log(proc.stdout, out_md)
+        final_md.write_text(parsed["final_text"], encoding="utf-8")
+        summary = {
+            "role": "builder",
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "tokens": parsed["tokens"],
+            "stop_hooks": parsed["stop_hooks"],
+            "mcp_calls": parsed["mcp_calls"],
+            "ephemeral": plan_extra["ephemeral"],
+            "is_error": proc.returncode != 0,
+            "final_md": str(final_md),
+        }
+    else:  # agy
+        stream_log.write_bytes(proc.stdout)
+        parsed = parse_agy_stream(proc.stdout)
+        res = parsed["result"]
+        if res.get("result"):
+            final_md.write_text(res["result"], encoding="utf-8")
+        summary = {
+            "role": "builder",
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "turns": res.get("turns"),
+            "tool_calls": parsed["tool_calls"],
+            "save_calls": parsed["save_calls"],
+            "tokens": parsed["tokens"],
+            "usage": parsed["usage"],
+            "status": res.get("status"),
+            "is_error": res.get("is_error", proc.returncode != 0),
+            "final_md": str(final_md),
+        }
+
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
     print(json.dumps(summary, indent=2))
@@ -549,7 +909,13 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    model = args.model or rcfg.get("default_model", "gpt-6.3-astra")
+    engine = str(args.engine or rcfg.get("engine") or "codex").strip().lower()
+    if engine not in SUPPORTED_ENGINES:
+        raise ValueError(f"Unsupported reviewer engine: {engine} (expected one of {SUPPORTED_ENGINES})")
+    model = resolve_engine_model(args.model, rcfg, engine, default_engine="codex")
+    ephemeral = (not args.no_ephemeral) and bool(rcfg.get("ephemeral", True))
+    max_images = int(rcfg.get("max_images", 8))
+
     role_key = f"reviewer-{args.pass_kind}"
     if args.effort:
         effort = args.effort
@@ -565,29 +931,73 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     out_dir = pathlib.Path(args.out_dir)
     out_md = out_dir / f"{args.run_name}_out.md"
     raw_log = out_dir / f"{args.run_name}_raw.log"
+    stream_log = out_dir / f"{args.run_name}_stream.log"
     full_md = out_dir / f"{args.run_name}_full.md"
+    agy_settings_file = out_dir / f"{args.run_name}_agy_readonly.settings.json"
 
-    cmd = build_codex_command(
-        model=model,
-        effort=effort,
-        workdir=args.workdir,
-        out_md=str(out_md),
-        pass_kind=args.pass_kind,
-        images=args.images,
-        max_images=int(rcfg.get("max_images", 8)),
-    )
+    readonly_settings: dict[str, Any] | None = None
+    plan_extra: dict[str, Any] = {}
+    if engine == "codex":
+        cmd = build_codex_command(
+            model=model,
+            effort=effort,
+            workdir=args.workdir,
+            out_md=str(out_md),
+            pass_kind=args.pass_kind,
+            images=args.images,
+            max_images=max_images,
+            ephemeral=ephemeral,
+        )
+        plan_extra = {
+            "ignore_user_config": True,
+            "zero_user_mcp": True,
+            "zero_stop_hooks": True,
+            "ephemeral": ephemeral,
+        }
+    elif engine == "claude":
+        cmd = build_claude_reviewer_command(
+            model=model,
+            effort=effort,
+            pass_kind=args.pass_kind,
+            images=args.images,
+            max_images=max_images,
+            ephemeral=ephemeral,
+        )
+        plan_extra = {
+            "safe_mode": True,
+            "zero_user_mcp": True,
+            "zero_stop_hooks": True,
+            "ephemeral": ephemeral,
+        }
+        if args.pass_kind == "visual":
+            plan_extra["image_delivery"] = "prompt_read_tool"
+    else:  # agy
+        readonly_settings = build_agy_readonly_settings(args.pass_kind)
+        cmd = build_agy_reviewer_command(
+            model=model,
+            effort=effort,
+            pass_kind=args.pass_kind,
+            settings_path=str(agy_settings_file),
+            images=args.images,
+            max_images=max_images,
+        )
+        plan_extra = {
+            "readonly_settings": readonly_settings,
+            "zero_user_mcp": True,
+        }
+        if args.pass_kind == "visual":
+            plan_extra["image_delivery"] = "prompt_read_tool"
 
     plan = {
         "role": role_key,
+        "engine": engine,
         "profile_source": prof_source,
         "model": model,
         "pass": args.pass_kind,
         "tier": args.tier,
         "effort": effort,
         "effort_reason": reason,
-        "ignore_user_config": True,
-        "zero_user_mcp": True,
-        "zero_stop_hooks": True,
+        **plan_extra,
         "image_count": len(args.images or []),
         "command": cmd,
     }
@@ -596,39 +1006,114 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    guard = (
-        "SYSTEM GUARD: Read-only ephemeral audit (--ignore-user-config). "
-        "Do NOT call MCP tools, external memory vaults, or hooks; write your full structured audit directly."
-    )
-    full_prompt = f"{guard}\n\n{prompt_text}"
+    if engine == "codex":
+        guard = (
+            "SYSTEM GUARD: Read-only audit (--ignore-user-config). "
+            "Do NOT call MCP tools, external memory vaults, or hooks; write your full structured audit directly."
+        )
+        full_prompt = f"{guard}\n\n{prompt_text}"
+        stdin_text = full_prompt
+    elif engine == "claude":
+        guard = (
+            "SYSTEM GUARD: Read-only Reviewer audit (--safe-mode --permission-mode plan). "
+            "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly."
+        )
+        parts = [guard]
+        if args.pass_kind == "visual":
+            parts.append(format_image_read_appendix(args.images, "Read"))
+        parts.append(prompt_text)
+        stdin_text = "\n\n".join(parts)
+    else:  # agy
+        agy_settings_file.write_text(json.dumps(readonly_settings, indent=2) + "\n", encoding="utf-8")
+        guard = (
+            "SYSTEM GUARD: Read-only Reviewer audit (--mode plan with deny write/mcp/web settings). "
+            "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly."
+        )
+        parts = [guard]
+        if args.pass_kind == "visual":
+            parts.append(format_image_read_appendix(args.images, "read_file"))
+        parts.append(prompt_text)
+        full_prompt = "\n\n".join(parts)
+        stdin_text = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
 
     t0 = time.monotonic()
     proc = subprocess.run(
         cmd,
-        input=full_prompt.encode("utf-8"),
+        input=stdin_text.encode("utf-8"),
         cwd=args.workdir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         check=False,
     )
     dur = round(time.monotonic() - t0, 1)
-    raw_log.write_bytes(proc.stdout)
-    parsed = parse_codex_log(proc.stdout, out_md)
-    full_md.write_text(parsed["final_text"], encoding="utf-8")
 
-    summary = {
-        "role": role_key,
-        "run_name": args.run_name,
-        "model": model,
-        "effort": effort,
-        "rc": proc.returncode,
-        "duration_sec": dur,
-        "tokens": parsed["tokens"],
-        "stop_hooks": parsed["stop_hooks"],
-        "mcp_calls": parsed["mcp_calls"],
-        "full_len": len(parsed["final_text"]),
-        "full_md": str(full_md),
-    }
+    if engine == "codex":
+        raw_log.write_bytes(proc.stdout)
+        parsed = parse_codex_log(proc.stdout, out_md)
+        full_md.write_text(parsed["final_text"], encoding="utf-8")
+        summary = {
+            "role": role_key,
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "tokens": parsed["tokens"],
+            "stop_hooks": parsed["stop_hooks"],
+            "mcp_calls": parsed["mcp_calls"],
+            "ephemeral": ephemeral,
+            "full_len": len(parsed["final_text"]),
+            "full_md": str(full_md),
+        }
+    elif engine == "claude":
+        stream_log.write_bytes(proc.stdout)
+        parsed = parse_claude_stream(proc.stdout)
+        res = parsed["result"]
+        final_text = str(res.get("result") or "")
+        full_md.write_text(final_text, encoding="utf-8")
+        summary = {
+            "role": role_key,
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "turns": res.get("turns"),
+            "tool_calls": parsed["tool_calls"],
+            "cost_usd": res.get("cost_usd"),
+            "is_error": res.get("is_error"),
+            "ephemeral": ephemeral,
+            "slash_commands_loaded": parsed["init"].get("slash_commands"),
+            "skills_loaded": parsed["init"].get("skills"),
+            "full_len": len(final_text),
+            "full_md": str(full_md),
+        }
+    else:  # agy
+        stream_log.write_bytes(proc.stdout)
+        parsed = parse_agy_stream(proc.stdout)
+        res = parsed["result"]
+        final_text = str(res.get("result") or "")
+        full_md.write_text(final_text, encoding="utf-8")
+        summary = {
+            "role": role_key,
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "turns": res.get("turns"),
+            "tool_calls": parsed["tool_calls"],
+            "tokens": parsed["tokens"],
+            "usage": parsed["usage"],
+            "status": res.get("status"),
+            "is_error": res.get("is_error", proc.returncode != 0),
+            "full_len": len(final_text),
+            "full_md": str(full_md),
+        }
+
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
     print(json.dumps(summary, indent=2))
@@ -690,11 +1175,13 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--out-dir", required=True)
     pb.add_argument("--workdir", default=".")
     pb.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
+    pb.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Builder (claude, codex, agy)")
     pb.add_argument("--model", default=None)
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pb.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
     pb.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
     pb.add_argument("--mcp-config", default=None)
+    pb.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
     pb.add_argument("--run-name", default="builder")
     pb.add_argument("--ledger", default=None)
     pb.add_argument("--dry-run", action="store_true")
@@ -706,11 +1193,13 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--pass", dest="pass_kind", choices=["visual", "binary"], required=True)
     pr.add_argument("--workdir", default=".")
     pr.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
+    pr.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Reviewer (codex, claude, agy)")
     pr.add_argument("--model", default=None)
     pr.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pr.add_argument("--effort", choices=["", "low", "medium", "high"], default="")
     pr.add_argument("--escalated-from", choices=["", "low", "medium"], default="")
     pr.add_argument("--images", nargs="*", default=[])
+    pr.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
     pr.add_argument("--run-name", default="reviewer")
     pr.add_argument("--ledger", default=None)
     pr.add_argument("--dry-run", action="store_true")

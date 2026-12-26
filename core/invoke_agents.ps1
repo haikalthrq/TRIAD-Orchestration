@@ -35,6 +35,7 @@ function Invoke-TriadBuilder {
         [Parameter(Mandatory)][string]$OutDir,
         [string]$Workdir = '.',
         [string]$Profile = '',
+        [ValidateSet('','claude','codex','agy')][string]$Engine = '',
         [string]$Model = '',
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
         [ValidateSet('','low','medium','high')][string]$Effort = '',
@@ -42,15 +43,18 @@ function Invoke-TriadBuilder {
         [string]$McpConfig = '',
         [string]$RunName = 'builder',
         [string]$Ledger = '',
+        [switch]$NoEphemeral,
         [switch]$DryRun
     )
     $pyArgs = @($script:OrchestratorPy, 'builder', '--prompt', $PromptFile, '--out-dir', $OutDir, '--workdir', $Workdir, '--tier', $Tier, '--run-name', $RunName)
     if ($Profile)       { $pyArgs += @('--profile', $Profile) }
+    if ($Engine)        { $pyArgs += @('--engine', $Engine) }
     if ($Model)         { $pyArgs += @('--model', $Model) }
     if ($Effort)        { $pyArgs += @('--effort', $Effort) }
     if ($EscalatedFrom) { $pyArgs += @('--escalated-from', $EscalatedFrom) }
     if ($McpConfig)     { $pyArgs += @('--mcp-config', $McpConfig) }
     if ($Ledger)        { $pyArgs += @('--ledger', $Ledger) }
+    if ($NoEphemeral)   { $pyArgs += '--no-ephemeral' }
     if ($DryRun)        { $pyArgs += '--dry-run' }
     & python @pyArgs
 }
@@ -63,6 +67,7 @@ function Invoke-TriadReviewer {
         [Parameter(Mandatory)][ValidateSet('visual','binary')][string]$Pass,
         [string]$Workdir = '.',
         [string]$Profile = '',
+        [ValidateSet('','claude','codex','agy')][string]$Engine = '',
         [string]$Model = '',
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
         [ValidateSet('','low','medium','high')][string]$Effort = '',
@@ -70,15 +75,18 @@ function Invoke-TriadReviewer {
         [string[]]$Images = @(),
         [string]$RunName = 'reviewer',
         [string]$Ledger = '',
+        [switch]$NoEphemeral,
         [switch]$DryRun
     )
     $pyArgs = @($script:OrchestratorPy, 'reviewer', '--prompt', $PromptFile, '--out-dir', $OutDir, '--pass', $Pass, '--workdir', $Workdir, '--tier', $Tier, '--run-name', $RunName)
     if ($Profile)       { $pyArgs += @('--profile', $Profile) }
+    if ($Engine)        { $pyArgs += @('--engine', $Engine) }
     if ($Model)         { $pyArgs += @('--model', $Model) }
     if ($Effort)        { $pyArgs += @('--effort', $Effort) }
     if ($EscalatedFrom) { $pyArgs += @('--escalated-from', $EscalatedFrom) }
     if ($Images.Count -gt 0) { $pyArgs += '--images'; $pyArgs += $Images }
     if ($Ledger)        { $pyArgs += @('--ledger', $Ledger) }
+    if ($NoEphemeral)   { $pyArgs += '--no-ephemeral' }
     if ($DryRun)        { $pyArgs += '--dry-run' }
     & python @pyArgs
 }

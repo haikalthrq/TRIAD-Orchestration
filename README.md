@@ -10,10 +10,10 @@ Built from real production multi-agent runs where unchecked 250-turn sessions, l
 
 ```mermaid
 flowchart LR
-    O["Orchestrator\n(Any Host Agent)\n• Scopes short sessions\n• Factual Context Index\n• 1-turn Contact Sheet\n• Zero-taste mechanical fixes"]
-    B["Builder CLI\n(Claude Code CLI — any model)\n• Single-writer access\n• --strict-mcp-config\n• --disable-slash-commands\n• Adaptive effort (low/med/high)"]
-    R1["Reviewer Pass 1\n(Codex CLI — any model)\n• Pure Visual / UX Diff\n• --ignore-user-config\n• 0 MCPs / 0 Stop hooks"]
-    R2["Reviewer Pass 2\n(Codex CLI — any model)\n• Read-only Technical Audit\n• Transparent repo verifier\n• Delta or full scope"]
+    O["Orchestrator\n(Antigravity, Claude Code, or Codex)\n• Scopes short sessions (<200k ctx)\n• Factual Context Index\n• 1-turn Contact Sheet\n• Zero-taste mechanical fixes"]
+    B["Builder CLI\n(--engine claude | codex | agy)\n• Single-writer access\n• Strict MCP/tool isolation\n• Adaptive effort (low/med/high)"]
+    R1["Reviewer Pass 1\n(--engine codex | claude | agy)\n• Pure Visual / UX Diff\n• Read-only / 0 MCPs / 0 hooks"]
+    R2["Reviewer Pass 2\n(--engine codex | claude | agy)\n• Read-only Technical Audit\n• Transparent repo verifier\n• Delta or full scope"]
 
     O -->|"Lean 1-page brief + facts"| B
     B -->|"Saved artifacts"| O
@@ -41,9 +41,10 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 ## Key Capabilities
 
 - **Zero-Token Adaptive Repo Bootstrap (`core/auto_profile.py` & `triad init`):** Point `python core/orchestrator.py init --repo /path/to/any-project` (or pass `--profile auto`) at any repository — even stacks without a dedicated adapter or multi-stack monorepos (Python, Rust, Go, Node/TS, Flutter/Dart, Unity/.NET, PHP, JVM, or custom). Inspects real files on disk to synthesize `.triad/profile.json` with verified `verifier.command`s, stack-specific forbidden globs & watched hashes, `visual_pass_applicable`, and tailored effort signals — never guessing scripts that do not exist.
-- **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code model (`--model`) and any Codex CLI model (`-m`), enforcing isolation flags mechanically instead of relying on prose reminders.
+- **Full Multi-Engine Role-Swapping (`--engine claude | codex | agy`):** Run **any** host agent (Antigravity, Claude Code, or Codex) as Orchestrator and freely assign `claude`, `codex`, or `agy` (Antigravity CLI) as Builder **or** Reviewer — with mechanically enforced isolation across all 6 `(role, engine)` pairs, engine-aware default model resolution, and optional `--no-ephemeral` when you want local session-based trackers to record Reviewer/Codex sessions.
+- **Model-Agnostic CLI Wrappers (`core/orchestrator.py` & `core/invoke_agents.ps1`):** Works with any Claude Code, Codex, or Antigravity model (`--model`), enforcing isolation flags mechanically instead of relying on prose reminders.
 - **Deterministic Adaptive Effort (`--tier auto`):** Zero-token local classifier chooses `low`, `medium`, or `high` from brief signals (with no artificial USD hard cap that could interrupt saves mid-session) while stripping file/instance paths so folder names never trigger false escalations. Emits `MIXED_SCOPE_WARNING` when a single brief mixes cosmetic and heavy engineering tasks, and supports explicit escalation (`--escalated-from low|medium`).
-- **Physical Reviewer Isolation:** Passes `--ignore-user-config` (plus `-c windows.sandbox="unelevated"` on Windows) to Codex CLI so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
+- **Physical Reviewer Isolation:** Passes `--ignore-user-config` + `-s read-only --ephemeral` (Codex), `--safe-mode --permission-mode plan --permission-prompts none` (Claude), or `--mode plan --sandbox --settings <deny-json>` (Antigravity CLI) so **zero user MCP servers, zero plugins, and zero Stop hooks** load during read-only reviews.
 - **1-Turn Visual Contact Sheets (`core/make_contact_sheet.py`):** Resizes captures to `1024–1280px` JPEG for Reviewer Pass 1 and composes one labeled grid image for the Orchestrator.
 - **Universal Pass 2 Verifier (`core/diff_guard.py`):** Transparent read-only check for Git HEAD/status hygiene, forbidden tracked file globs, protected-path diffs, file SHA-256 manifests, and optional project verifier commands.
 - **JSONL Usage Ledger (`core/orchestrator.py ledger`):** Automatically tracks `model`, `effort`, `turns`, `tokens`, `cost_usd`, `stop_hooks`, and `duration_sec` across every run.
@@ -55,7 +56,7 @@ Measured directly before and after adopting TRIAD rules on a large 84 MB 3D/code
 
 ### Prerequisites
 - Python 3.10+ (standard library for core; `pip install pillow` for `make_contact_sheet.py`)
-- Optional CLIs for live agent execution: [Claude Code CLI](https://docs.anthropic.com) (`claude`) and [Codex CLI](https://github.com/openai/codex) (`codex`)
+- Optional CLIs for live agent execution: [Claude Code CLI](https://docs.anthropic.com) (`claude`), [Codex CLI](https://github.com/openai/codex) (`codex`), and/or Antigravity CLI (`agy`, authenticated and on `PATH` for `--engine agy`)
 
 ### 0. Auto-bootstrap ANY repository (`$0` tokens, no adapter required)
 ```bash
@@ -73,22 +74,35 @@ python core/orchestrator.py classify \
 
 ### 2. Dry-run Builder & Reviewer commands (any model)
 ```bash
-# Builder (Claude CLI — any model)
+# Builder (default: Claude CLI — swap with --engine codex or --engine agy)
 python core/orchestrator.py builder \
   --prompt templates/builder_brief.md \
   --out-dir .triad-runs/demo \
   --profile examples/generic-code-repo/profile.json \
+  --engine claude \
   --model claude-opus-5-6 \
   --tier auto --dry-run
 
-# Reviewer Pass 2 (Codex CLI — any model, read-only, 0 MCPs/hooks)
+# Reviewer Pass 2 (default: Codex CLI — swap with --engine claude or --engine agy)
 python core/orchestrator.py reviewer \
   --prompt templates/reviewer_pass2_technical.md \
   --out-dir .triad-runs/demo \
   --pass binary \
   --profile examples/generic-code-repo/profile.json \
+  --engine codex \
   --model gpt-6.3-astra \
   --tier auto --dry-run
+
+# Example: Claude Code as Orchestrator calling Antigravity (agy) as Builder & Claude as read-only Reviewer
+python core/orchestrator.py builder \
+  --prompt templates/builder_brief.md \
+  --out-dir .triad-runs/demo \
+  --profile auto --engine agy --tier auto --dry-run
+python core/orchestrator.py reviewer \
+  --prompt templates/reviewer_pass1_visual.md \
+  --out-dir .triad-runs/demo \
+  --pass visual --images view_01.jpg \
+  --profile auto --engine claude --tier auto --dry-run
 ```
 
 ### 3. Run universal Pass 2 Git/protected-path/hash verification
