@@ -189,14 +189,28 @@ def resolve_engine_model(
     role_cfg: dict[str, Any],
     engine: str,
     default_engine: str,
+    effort: str | None = None,
 ) -> str:
-    """Resolve model ID for the selected engine without leaking another engine's model name."""
+    """Resolve model ID for the selected engine/effort without leaking another engine's model name.
+
+    Supports optional hybrid tier-aware routing via `effort_models`:
+      - per-engine: `effort_models[engine][effort]` (e.g. `{"claude": {"low": "claude-sonnet-5-6", "high": "claude-opus-5-6"}}`)
+      - flat (only when `engine == configured_engine`): `effort_models[effort]`
+    """
     if cli_model:
         return cli_model
+    configured_engine = str(role_cfg.get("engine") or default_engine)
+    if effort:
+        em = role_cfg.get("effort_models")
+        if isinstance(em, dict):
+            eng_map = em.get(engine)
+            if isinstance(eng_map, dict) and eng_map.get(effort):
+                return str(eng_map[effort])
+            if engine == configured_engine and isinstance(em.get(effort), str) and em.get(effort):
+                return str(em[effort])
     models_map = role_cfg.get("models")
     if isinstance(models_map, dict) and models_map.get(engine):
         return str(models_map[engine])
-    configured_engine = str(role_cfg.get("engine") or default_engine)
     if engine == configured_engine and role_cfg.get("default_model"):
         return str(role_cfg["default_model"])
     return DEFAULT_ENGINE_MODELS[engine]
@@ -1081,7 +1095,6 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     engine = str(args.engine or bcfg.get("engine") or "claude").strip().lower()
     if engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported builder engine: {engine} (expected one of {SUPPORTED_ENGINES})")
-    model = resolve_engine_model(args.model, bcfg, engine, default_engine="claude")
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
@@ -1100,6 +1113,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         effort = tier_map[args.tier]
         reason = f"fixed --tier {args.tier}"
         mixed = False
+    model = resolve_engine_model(args.model, bcfg, engine, default_engine="claude", effort=effort)
 
     if mixed:
         print(
@@ -1355,7 +1369,6 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     engine = str(args.engine or rcfg.get("engine") or "codex").strip().lower()
     if engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported reviewer engine: {engine} (expected one of {SUPPORTED_ENGINES})")
-    model = resolve_engine_model(args.model, rcfg, engine, default_engine="codex")
     ephemeral = (not args.no_ephemeral) and bool(rcfg.get("ephemeral", True))
     max_images = int(rcfg.get("max_images", 8))
 
@@ -1377,6 +1390,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         effort = tier_map[args.tier]
         reason = f"fixed --tier {args.tier}"
+    model = resolve_engine_model(args.model, rcfg, engine, default_engine="codex", effort=effort)
 
     out_dir = pathlib.Path(args.out_dir)
     out_md = out_dir / f"{args.run_name}_out.md"

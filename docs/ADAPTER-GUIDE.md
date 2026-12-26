@@ -62,6 +62,13 @@ adapters/<adapter-name>/
     "effort_ranges": {
       "codex": ["high", "xhigh"]
     },
+    "effort_models": {
+      "claude": {
+        "low": "claude-sonnet-5-6",
+        "medium": "claude-sonnet-5-6",
+        "high": "claude-opus-5-6"
+      }
+    },
     "max_images": 6,
     "ephemeral": true
   },

@@ -921,6 +921,36 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             "custom-model",
         )
 
+        # Hybrid tier-aware model routing via effort_models (e.g. Sonnet for low/medium, Opus for high)
+        cfg_hybrid = {
+            "engine": "claude",
+            "default_model": "claude-sonnet-5-6",
+            "effort_models": {
+                "claude": {
+                    "low": "claude-sonnet-5-6",
+                    "medium": "claude-sonnet-5-6",
+                    "high": "claude-opus-5-6",
+                }
+            },
+        }
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_hybrid, "claude", default_engine="codex", effort="low"),
+            "claude-sonnet-5-6",
+        )
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_hybrid, "claude", default_engine="codex", effort="high"),
+            "claude-opus-5-6",
+        )
+        # Explicit --model always overrides effort_models, and switching engines never leaks claude models
+        self.assertEqual(
+            orchestrator.resolve_engine_model("claude-opus-5-6", cfg_hybrid, "claude", default_engine="codex", effort="medium"),
+            "claude-opus-5-6",
+        )
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_hybrid, "codex", default_engine="codex", effort="high"),
+            "gpt-6.3-astra",
+        )
+
     def test_claude_reviewer_isolation_and_image_guards(self) -> None:
         cmd_vis = orchestrator.build_claude_reviewer_command(
             model="claude-opus-5-6",
