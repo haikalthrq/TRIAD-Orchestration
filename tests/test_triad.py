@@ -1056,7 +1056,7 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             wsl_cwd=r"D:\Games\My Mod",
             agy_exe="agy",
         )
-        self.assertEqual(cmd_wsl[:5], ["wsl", "-d", "Debian", "--cd", "/mnt/d/Games/My Mod"])
+        self.assertEqual(cmd_wsl[:6], ["wsl", "-d", "Debian", "--cd", "/mnt/d/Games/My Mod", "-e"])
         self.assertIn("agy", cmd_wsl)
         self.assertEqual(cmd_wsl[cmd_wsl.index("--settings") + 1], "/mnt/d/Games/ro.settings.json")
         self.assertIn("--dangerously-skip-permissions", cmd_wsl)

@@ -905,7 +905,7 @@ def build_agy_command(
     if wsl_cwd:
         cmd += ["--cd", windows_to_wsl_path(wsl_cwd)]
     cmd += [
-        "--",
+        "-e",
         "bash",
         "-lc",
         'export PATH="$HOME/.local/bin:$PATH"; exec "$@"',
