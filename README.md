@@ -54,6 +54,8 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 | **Reviewer Pass 2 (Technical)** | `108,691` tokens (`14m 02s`, rewrote binary parser from scratch every `--ephemeral` run) | **`29,281` tokens** (`8m 10s`, transparent repo verifier + delta checks, `0` hooks/MCPs) | **`-73%` tokens / `-42%` time** |
 | **Orchestrator Cycle Load** | `39–45` turns, `2.45 MB` raw captures (`9–10` sequential image reads) | **`25` turns**, **`336 KB` (`-86%`)** resized JPEGs + **1 labeled contact sheet (`1` read turn)** | **`-36%` to `-44%` turns / `-89%` image reads** |
 
+> **Measurement Scope & Methodology Notes:** To keep economic claims transparent for external reviewers, separate three distinct layers: **(1) Token reduction** (`-78%` / `-73%` reviewer tokens), **(2) API-equivalent cost estimate** (`$15.45–$20.95` → `$1.29`, arithmetically `91.65%–93.84%`), and **(3) Direct API billing (`$0.00` actual spend under flat subscription plans)**. Because before/after cycles reflect real repository work rather than synthetic micro-benchmarks, turn counts, stripped MCP tools/skills/hooks, and task complexity differ across runs—treat these figures as scoped operational observations from one 84 MB repo, not universal guarantees. Use `python core/orchestrator.py ledger` to collect comparable JSONL telemetry on your own workspace.
+
 ### 2. 7-Day Multi-Agent Telemetry Insights (`5,535` Real Turns)
 
 <p align="center">
