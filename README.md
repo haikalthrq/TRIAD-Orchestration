@@ -39,6 +39,14 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 
 ### 1. Before vs. After TRIAD (Single-Cycle Isolation & Tool Trimming)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/triad_savings_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/triad_savings_light.svg">
+    <img alt="Before vs. After TRIAD Optimization" src="docs/assets/triad_savings_dark.svg" width="100%">
+  </picture>
+</p>
+
 | Role | Before TRIAD Optimization | With TRIAD Optimization | Measured Delta |
 | :--- | :--- | :--- | :--- |
 | **Builder (Claude CLI)** | `$15.45–$20.95` single pass (`$60–$79` window; `228–281` turns, `116` slash cmds + `84` skills loaded per turn) | **`$1.29`** single pass (`$4.56` window; `34` turns, `0` slash cmds, `0` skills, `45` unused MCP tools stripped) | **`-92%` cost** |
@@ -47,6 +55,22 @@ All figures below come directly from real local CLI logs and 7-day plan-equivale
 | **Orchestrator Cycle Load** | `39–45` turns, `2.45 MB` raw captures (`9–10` sequential image reads) | **`25` turns**, **`336 KB` (`-86%`)** resized JPEGs + **1 labeled contact sheet (`1` read turn)** | **`-36%` to `-44%` turns / `-89%` image reads** |
 
 ### 2. 7-Day Multi-Agent Telemetry Insights (`5,535` Real Turns)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/context_depth_cliff_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/context_depth_cliff_light.svg">
+    <img alt="The 86.5% Context-Depth Cliff" src="docs/assets/context_depth_cliff_dark.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quota_and_economics_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/quota_and_economics_light.svg">
+    <img alt="Subscription Quota Offload and Asymmetric Engine Economics" src="docs/assets/quota_and_economics_dark.svg" width="100%">
+  </picture>
+</p>
 
 | Finding | Real Production Measurement | Architectural Takeaway in TRIAD |
 | :--- | :--- | :--- |
@@ -151,7 +175,8 @@ python -m unittest discover -s tests -v
 | Path | Status | Purpose |
 | :--- | :--- | :--- |
 | `core/` | Tested | Cross-platform Python engine, zero-token `auto_profile.py` (`init`), contact-sheet tool, `diff_guard.py`, Windows PS1 shim |
-| `docs/` | Canonical | `PROTOCOL.md` (5 rules) and `ADAPTER-GUIDE.md` (how to contribute verified adapters) |
+| `docs/` | Canonical | `PROTOCOL.md` (5 rules), `ADAPTER-GUIDE.md`, and Light/Dark telemetry SVGs under `docs/assets/` |
+| `scripts/` | Tested | Deterministic stdlib `generate_charts.py` reproducing all `docs/assets/*.svg` charts |
 | `templates/` | Ready | Declarative profile schema + Rule 1/Rule 2 brief & review templates |
 | `adapters/roblox-studio/` | **Production-verified** | Generic Roblox Studio single-writer MCP profile, 45 disallowed tools, Lune hook pattern |
 | `adapters/web-frontend/` | **Workflow-verified** | React/TypeScript/Vite profile, isolated multi-viewport visual QA workflow, and read-only `verifier.py` |

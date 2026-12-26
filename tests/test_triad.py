@@ -1245,18 +1245,25 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
 
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
+        import xml.etree.ElementTree as ET
+
         forbidden_tokens = ("AntaresR4ContractorsYard", "antares-bergun", "C:\\Users\\Haikal", "gho_")
+        svg_count = 0
         for p in REPO_ROOT.rglob("*"):
             if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts:
                 continue
             if p.suffix == ".json":
                 json.loads(p.read_text(encoding="utf-8"))
-            if p.suffix in (".md", ".py", ".ps1", ".json"):
+            if p.suffix == ".svg":
+                ET.fromstring(p.read_text(encoding="utf-8"))
+                svg_count += 1
+            if p.suffix in (".md", ".py", ".ps1", ".json", ".svg"):
                 txt = p.read_text(encoding="utf-8", errors="ignore")
                 for tok in forbidden_tokens:
                     if p.name == "test_triad.py":
                         continue
                     self.assertNotIn(tok, txt, f"Private/local leak '{tok}' found in {p}")
+        self.assertGreaterEqual(svg_count, 6)
 
 
 if __name__ == "__main__":

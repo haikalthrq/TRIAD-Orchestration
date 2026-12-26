@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="488" viewBox="0 0 920 488" role="img" aria-label="Before vs After TRIAD Optimization">
+  <title>Before vs After TRIAD Optimization</title>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+  </style>
+  <rect x="0.5" y="0.5" width="919" height="487" rx="14" fill="#0d1117" stroke="#30363d"/>
+  <rect x="28" y="22" width="228" height="22" rx="11" fill="#161b22" stroke="#30363d"/>
+  <text x="142.0" y="36.5" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#58a6ff">SINGLE-CYCLE MEASURED DELTA</text>
+  <text x="28" y="69" class="sans" font-size="20" font-weight="700" fill="#f0f6fc">Before vs. After TRIAD Optimization</text>
+  <text x="28" y="89" class="sans" font-size="12.5" fill="#8b949e">Measured on an 84 MB 3D/codebase repository · Same model families · Zero quality regression</text>
+  <rect x="668" y="66" width="12" height="12" rx="3" fill="#484f58"/>
+  <text x="686" y="76" class="sans" font-size="11.5" fill="#8b949e">Before TRIAD</text>
+  <rect x="786" y="66" width="12" height="12" rx="3" fill="#3fb950"/>
+  <text x="804" y="76" class="sans" font-size="11.5" font-weight="600" fill="#f0f6fc">With TRIAD</text>
+  <line x1="28" y1="106" x2="892" y2="106" stroke="#21262d"/>
+  <text x="28" y="138" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Builder Cost / Pass</text>
+  <text x="28" y="157" class="sans" font-size="10.8" fill="#8b949e">Claude CLI · 228–281 → 34 turns · 45 unused MCPs stripped</text>
+  <rect x="320" y="125" width="290" height="15" rx="4" fill="#484f58"/>
+  <text x="619" y="136.5" class="mono" font-size="11" fill="#8b949e">$15.45–$20.95</text>
+  <rect x="320" y="146" width="23" height="15" rx="4" fill="#3fb950"/>
+  <text x="352" y="157.5" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">$1.29</text>
+  <rect x="782" y="130" width="110" height="28" rx="14" fill="#12261e" stroke="#238636"/>
+  <text x="837.0" y="148" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">-92% cost</text>
+  <line x1="28" y1="179" x2="892" y2="179" stroke="#21262d"/>
+  <text x="28" y="204" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Reviewer Pass 1 (Visual)</text>
+  <text x="28" y="223" class="sans" font-size="10.8" fill="#8b949e">Codex CLI · --ignore-user-config · 4 → 0 hooks &amp; MCPs</text>
+  <rect x="320" y="191" width="290" height="15" rx="4" fill="#484f58"/>
+  <text x="619" y="202.5" class="mono" font-size="11" fill="#8b949e">40,530 tok (3m 09s)</text>
+  <rect x="320" y="212" width="63" height="15" rx="4" fill="#3fb950"/>
+  <text x="392" y="223.5" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">8,815 tok (25.7s)</text>
+  <rect x="782" y="196" width="110" height="28" rx="14" fill="#12261e" stroke="#238636"/>
+  <text x="837.0" y="214" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">-78% tokens</text>
+  <line x1="28" y1="245" x2="892" y2="245" stroke="#21262d"/>
+  <text x="28" y="270" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Reviewer Pass 2 (Technical)</text>
+  <text x="28" y="289" class="sans" font-size="10.8" fill="#8b949e">Codex CLI · transparent repo verifier + delta scope</text>
+  <rect x="320" y="257" width="290" height="15" rx="4" fill="#484f58"/>
+  <text x="619" y="268.5" class="mono" font-size="11" fill="#8b949e">108,691 tok (14m 02s)</text>
+  <rect x="320" y="278" width="78" height="15" rx="4" fill="#3fb950"/>
+  <text x="407" y="289.5" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">29,281 tok (8m 10s)</text>
+  <rect x="782" y="262" width="110" height="28" rx="14" fill="#12261e" stroke="#238636"/>
+  <text x="837.0" y="280" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">-73% tokens</text>
+  <line x1="28" y1="311" x2="892" y2="311" stroke="#21262d"/>
+  <text x="28" y="336" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Orchestrator Image Reads</text>
+  <text x="28" y="355" class="sans" font-size="10.8" fill="#8b949e">2.45 MB raw captures → 336 KB (-86%) 1-turn contact sheet</text>
+  <rect x="320" y="323" width="290" height="15" rx="4" fill="#484f58"/>
+  <text x="619" y="334.5" class="mono" font-size="11" fill="#8b949e">9–10 sequential reads</text>
+  <rect x="320" y="344" width="31" height="15" rx="4" fill="#3fb950"/>
+  <text x="360" y="355.5" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">1 contact sheet</text>
+  <rect x="782" y="328" width="110" height="28" rx="14" fill="#12261e" stroke="#238636"/>
+  <text x="837.0" y="346" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">-89% reads</text>
+  <line x1="28" y1="377" x2="892" y2="377" stroke="#21262d"/>
+  <text x="28" y="402" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Orchestrator Cycle Turns</text>
+  <text x="28" y="421" class="sans" font-size="10.8" fill="#8b949e">Fresh input -49% to -84% (pair w/ Rule 5 &lt;200k ctx)</text>
+  <rect x="320" y="389" width="290" height="15" rx="4" fill="#484f58"/>
+  <text x="619" y="400.5" class="mono" font-size="11" fill="#8b949e">39–45 turns</text>
+  <rect x="320" y="410" width="173" height="15" rx="4" fill="#3fb950"/>
+  <text x="502" y="421.5" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">25 turns</text>
+  <rect x="782" y="394" width="110" height="28" rx="14" fill="#12261e" stroke="#238636"/>
+  <text x="837.0" y="412" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">-40% turns</text>
+  <line x1="28" y1="450" x2="892" y2="450" stroke="#21262d"/>
+  <text x="28" y="471" class="sans" font-size="11" fill="#6e7681">Source: production CLI stream logs &amp; JSONL telemetry ledgers (plan-equivalent USD; $0.00 direct API billed). Bar widths normalized per metric.</text>
+</svg>
