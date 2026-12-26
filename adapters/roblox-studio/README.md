@@ -13,8 +13,8 @@ Roblox Studio workflows expose **50+ MCP tools** (asset generators, cloud deploy
 
 1. **Strict Single-Writer Studio MCP (`studio_mcp.example.json`):** Only Builder attaches `Roblox_Studio`, trimmed down to **5 core Studio tools** (`execute_luau`, `screen_capture`, `save_place`, `get_studio_state`, `list_roblox_studios`) while explicitly blocking **45 unused/risky tools** (including `open_cloud_invoke`, `close_place`, `open_place`, `start_stop_play`).
 2. **Physical Zero-Studio-MCP Reviewer:** Codex runs with `--ignore-user-config` + `-c windows.sandbox="unelevated"` + `-s read-only --ephemeral`, guaranteeing `Roblox_Studio` MCP is physically unavailable to the Reviewer while still allowing local `lune` and `python` inspection of saved `.rbxl` files.
-3. **Adaptive 3D Workload Signals:** Distinguishes lightweight visual/foliage/color micro-fixes (`low`) from heavy 3D rail/turnout/spline/bridge/voxel geometry (`medium`) and full-district rebuilds (`high`).
-4. **Local-Only Safety Guards:** Forbids tracking `*.rbxl` / `*.rbxlx` in Git and defers Play Solo FPS benchmarking to dedicated QA passes.
+3. **Adaptive 3D Workload Signals & Execution Modes (`--mode playtest`):** Distinguishes lightweight visual/foliage/color micro-fixes (`low`) from heavy 3D rail/turnout/spline/bridge/voxel geometry (`medium`) and full-district rebuilds (`high`) on flagship models. For Play Solo QA, walkability, and FPS benchmarking — still inside the Executor role of TRIAD (no 4th agent role!) — pass `--mode playtest` to switch automatically to a cost-efficient model (`claude-sonnet-5-6`, `medium`–`high`), enable `start_stop_play`, `character_navigation`, and `get_console_output`, and **physically block `save_place`** so playtesters cannot overwrite `.rbxl`.
+4. **Local-Only Safety Guards:** Forbids tracking `*.rbxl` / `*.rbxlx` in Git and defers Play Solo FPS benchmarking to dedicated `--mode playtest` QA passes.
 
 ## Studio Viewport & Low-RAM Pass 2 Tips
 

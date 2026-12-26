@@ -1243,6 +1243,75 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             self.assertEqual(json.loads(p_b_xhi.stdout)["effort"], "xhigh")
 
 
+class TestModelsByTierAndPlaytestMode(unittest.TestCase):
+    """Verify `builder.models_by_tier` and `--mode playtest` stay inside TRIAD's 3-role architecture."""
+
+    def test_models_by_tier_and_cross_engine_safety(self) -> None:
+        role_cfg = {
+            "engine": "claude",
+            "default_model": "claude-opus-5-6",
+            "models_by_tier": {
+                "low": "claude-sonnet-5-6",
+                "medium": "claude-opus-5-6",
+                "high": "claude-opus-5-6",
+            },
+        }
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, role_cfg, "claude", "claude", effort="low"),
+            "claude-sonnet-5-6",
+        )
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, role_cfg, "claude", "claude", effort="medium"),
+            "claude-opus-5-6",
+        )
+        # Explicit --model wins over models_by_tier
+        self.assertEqual(
+            orchestrator.resolve_engine_model("custom-model", role_cfg, "claude", "claude", effort="low"),
+            "custom-model",
+        )
+        # Cross-engine isolation: flat claude models_by_tier must NEVER leak into codex engine!
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, role_cfg, "codex", "claude", effort="low"),
+            orchestrator.DEFAULT_ENGINE_MODELS["codex"],
+        )
+
+    def test_roblox_playtest_mode_blocks_save_place_and_uses_sonnet(self) -> None:
+        profile_path = REPO_ROOT / "adapters/roblox-studio/profile.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            brief = td / "playtest_brief.md"
+            brief.write_text("Run Play Solo 8-point FPS benchmark and walkability check.\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder",
+                    "--prompt", str(brief),
+                    "--out-dir", str(td / "out"),
+                    "--workdir", str(REPO_ROOT),
+                    "--profile", str(profile_path),
+                    "--mode", "playtest",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            plan = json.loads(proc.stdout)
+            self.assertEqual(plan["role"], "builder")
+            self.assertEqual(plan["mode"], "playtest")
+            self.assertEqual(plan["model"], "claude-sonnet-5-6")
+            self.assertIn(plan["effort"], ("medium", "high"))
+            cmd_str = " ".join(plan["command"])
+            self.assertIn("mcp__Roblox_Studio__start_stop_play", cmd_str)
+            self.assertIn("mcp__Roblox_Studio__character_navigation", cmd_str)
+            # save_place MUST be in --disallowedTools and NOT in --allowedTools
+            allowed_idx = plan["command"].index("--allowedTools") + 1
+            disallowed_idx = plan["command"].index("--disallowedTools") + 1
+            self.assertNotIn("mcp__Roblox_Studio__save_place", plan["command"][allowed_idx])
+            self.assertIn("mcp__Roblox_Studio__save_place", plan["command"][disallowed_idx])
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET

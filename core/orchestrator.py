@@ -159,19 +159,64 @@ def _apply_effort_range(
     return EFFORT_ORDER[idx], note
 
 
+def merge_builder_mode(
+    bcfg: dict[str, Any],
+    mode: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Merge an optional named sub-mode from `builder.modes` (e.g., `playtest`)
+    onto the base builder configuration while staying inside TRIAD's 3-role model.
+    """
+    if not mode:
+        return dict(bcfg), "default"
+    modes = bcfg.get("modes")
+    if not isinstance(modes, dict) or mode not in modes or not isinstance(modes[mode], dict):
+        avail = sorted(modes.keys()) if isinstance(modes, dict) else []
+        raise ValueError(f"Unknown builder mode {mode!r} (available: {avail})")
+    merged = {k: v for k, v in bcfg.items() if k != "modes"}
+    merged.update(modes[mode])
+    return merged, str(mode)
+
+
 def resolve_engine_model(
     cli_model: str | None,
     role_cfg: dict[str, Any],
     engine: str,
     default_engine: str,
+    effort: str | None = None,
+    tier: str | None = None,
 ) -> str:
     """Resolve model ID for the selected engine without leaking another engine's model name."""
     if cli_model:
         return cli_model
+    configured_engine = str(role_cfg.get("engine") or default_engine)
+
+    # Optional per-tier/effort model routing (`models_by_tier`), strictly cross-engine safe:
+    # - Nested `{ "<engine>": { "low": "...", ... } }` applies to that specific engine.
+    # - Flat `{ "low": "...", "medium": "...", ... }` applies ONLY when `engine == configured_engine`.
+    mbt = role_cfg.get("models_by_tier")
+    if isinstance(mbt, dict):
+        tier_map: dict[str, Any] | None = None
+        if isinstance(mbt.get(engine), dict):
+            tier_map = mbt[engine]
+        elif engine == configured_engine and not any(isinstance(v, dict) for v in mbt.values()):
+            tier_map = mbt
+        if tier_map:
+            alias_map = {"micro": "low", "standard": "medium", "heavy": "high"}
+            candidates: list[str] = []
+            if effort:
+                candidates.append(str(effort).strip().lower())
+            if tier and tier != "auto":
+                t_norm = str(tier).strip().lower()
+                candidates.append(t_norm)
+                if t_norm in alias_map:
+                    candidates.append(alias_map[t_norm])
+            for key in candidates:
+                if tier_map.get(key):
+                    return str(tier_map[key])
+
     models_map = role_cfg.get("models")
     if isinstance(models_map, dict) and models_map.get(engine):
         return str(models_map[engine])
-    configured_engine = str(role_cfg.get("engine") or default_engine)
     if engine == configured_engine and role_cfg.get("default_model"):
         return str(role_cfg["default_model"])
     return DEFAULT_ENGINE_MODELS[engine]
@@ -770,14 +815,16 @@ def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
 
 def _cmd_builder(args: argparse.Namespace) -> int:
     prof, prof_source, prof_base_dir = resolve_profile(args.profile, args.workdir)
-    bcfg = prof.get("builder", {})
+    bcfg, active_mode = merge_builder_mode(prof.get("builder", {}), getattr(args, "mode", None))
+    effective_prof = {**prof, "builder": bcfg}
     prompt_path = pathlib.Path(args.prompt)
     prompt_text = prompt_path.read_text(encoding="utf-8")
 
     engine = str(args.engine or bcfg.get("engine") or "claude").strip().lower()
     if engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported builder engine: {engine} (expected one of {SUPPORTED_ENGINES})")
-    model = resolve_engine_model(args.model, bcfg, engine, default_engine="claude")
+
+    active_range = resolve_effort_range(role="builder", profile=effective_prof, engine=engine)
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
@@ -787,15 +834,25 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             prompt_text,
             role="builder",
             escalated_from=args.escalated_from,
-            profile=prof,
+            profile=effective_prof,
             engine=engine,
         )
         effort, reason, mixed = dec.effort, dec.reason, dec.mixed_warning
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
-        effort = tier_map[args.tier]
-        reason = f"fixed --tier {args.tier}"
+        base_effort = tier_map[args.tier]
+        effort, range_note = _apply_effort_range(base_effort, args.escalated_from, active_range)
+        reason = f"{range_note} (fixed --tier {args.tier})" if range_note else f"fixed --tier {args.tier}"
         mixed = False
+
+    model = resolve_engine_model(
+        args.model,
+        bcfg,
+        engine,
+        default_engine="claude",
+        effort=effort,
+        tier=args.tier,
+    )
 
     if mixed:
         print(
@@ -875,11 +932,13 @@ def _cmd_builder(args: argparse.Namespace) -> int:
 
     plan = {
         "role": "builder",
+        "mode": active_mode,
         "engine": engine,
         "profile_source": prof_source,
         "model": model,
         "tier": args.tier,
         "effort": effort,
+        "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
         "mixed_warning": mixed,
         **plan_extra,
@@ -989,7 +1048,6 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     engine = str(args.engine or rcfg.get("engine") or "codex").strip().lower()
     if engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported reviewer engine: {engine} (expected one of {SUPPORTED_ENGINES})")
-    model = resolve_engine_model(args.model, rcfg, engine, default_engine="codex")
     ephemeral = (not args.no_ephemeral) and bool(rcfg.get("ephemeral", True))
     max_images = int(rcfg.get("max_images", 8))
 
@@ -1011,6 +1069,14 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         effort = tier_map[args.tier]
         reason = f"fixed --tier {args.tier}"
+    model = resolve_engine_model(
+        args.model,
+        rcfg,
+        engine,
+        default_engine="codex",
+        effort=effort,
+        tier=args.tier,
+    )
 
     out_dir = pathlib.Path(args.out_dir)
     out_md = out_dir / f"{args.run_name}_out.md"
@@ -1267,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--workdir", default=".")
     pb.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
     pb.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Builder (claude, codex, agy)")
+    pb.add_argument("--mode", default=None, help="Optional builder sub-mode from profile builder.modes (e.g., 'playtest' for read-only Play Solo QA)")
     pb.add_argument("--model", default=None)
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pb.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
