@@ -902,6 +902,10 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             orchestrator.resolve_engine_model(None, cfg_claude_default, "agy", default_engine="claude"),
             "gemini-4-neon-high",
         )
+        self.assertEqual(
+            orchestrator.resolve_engine_model(None, cfg_claude_default, "omp", default_engine="claude"),
+            "antigravity-cli/gemini-helium",
+        )
 
         cfg_with_map = {
             "engine": "codex",
@@ -1059,6 +1063,138 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
         self.assertTrue(err_parsed["result"]["is_error"])
         self.assertEqual(err_parsed["result"]["error"], "invalid model")
 
+    def test_omp_builder_and_reviewer_commands(self) -> None:
+        cmd_b = orchestrator.build_omp_command(
+            model="antigravity-cli/gemini-helium",
+            effort="medium",
+            tools=orchestrator._normalize_omp_tools(["Read", "Write", "Edit", "Bash", "Glob", "Grep", "mcp__foo__bar"]),
+            strict_tools=True,
+            ephemeral=True,
+            omp_exe="omp",
+        )
+        self.assertIn("-p", cmd_b)
+        self.assertEqual(cmd_b[cmd_b.index("--mode") + 1], "json")
+        self.assertEqual(cmd_b[cmd_b.index("--model") + 1], "antigravity-cli/gemini-helium")
+        self.assertEqual(cmd_b[cmd_b.index("--thinking") + 1], "medium")
+        for flag in (
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+            "--no-lsp",
+            "--no-title",
+            "--no-judge",
+            "--no-spotlight",
+            "--no-tools",
+        ):
+            self.assertIn(flag, cmd_b)
+        tools_val = cmd_b[cmd_b.index("--tools") + 1].split(",")
+        self.assertEqual(tools_val, ["read", "write", "edit", "bash", "glob", "grep"])
+        self.assertNotIn("mcp__foo__bar", tools_val)
+
+        cmd_rv = orchestrator.build_omp_reviewer_command(
+            model="antigravity-cli/gemini-helium",
+            effort="low",
+            pass_kind="visual",
+            images=["v1.jpg"],
+            max_images=6,
+            ephemeral=True,
+            omp_exe="omp",
+        )
+        rv_tools = cmd_rv[cmd_rv.index("--tools") + 1].split(",")
+        self.assertEqual(rv_tools, ["read", "grep", "glob"])
+        self.assertNotIn("bash", rv_tools)
+        self.assertNotIn("write", rv_tools)
+        self.assertNotIn("edit", rv_tools)
+
+        cmd_rb = orchestrator.build_omp_reviewer_command(
+            model="antigravity-cli/gemini-helium",
+            effort="high",
+            pass_kind="binary",
+            images=[],
+            ephemeral=False,
+            omp_exe="omp",
+        )
+        self.assertNotIn("--no-session", cmd_rb)
+        rb_tools = cmd_rb[cmd_rb.index("--tools") + 1].split(",")
+        self.assertEqual(rb_tools, ["read", "grep", "glob", "bash"])
+        self.assertNotIn("write", rb_tools)
+        self.assertNotIn("edit", rb_tools)
+
+        with self.assertRaises(ValueError):
+            orchestrator.build_omp_reviewer_command(
+                model="antigravity-cli/gemini-helium",
+                effort="low",
+                pass_kind="binary",
+                images=["v1.jpg"],
+            )
+        with self.assertRaises(ValueError):
+            orchestrator.build_omp_reviewer_command(
+                model="antigravity-cli/gemini-helium",
+                effort="low",
+                pass_kind="visual",
+                images=[f"{i}.jpg" for i in range(7)],
+                max_images=6,
+            )
+
+    def test_parse_omp_stream_success_and_error(self) -> None:
+        lines = [
+            json.dumps({"type": "session", "version": 3, "id": "sess-1", "cwd": "/repo"}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "tool_execution_end", "toolName": "read", "isError": False}),
+            json.dumps({"type": "tool_execution_end", "toolName": "save_artifact", "isError": False}),
+            json.dumps({
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "antigravity-cli",
+                    "model": "gemini-helium",
+                    "content": [{"type": "toolCall", "name": "read"}],
+                    "usage": {"input": 2950, "output": 44, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2994, "cost": {"total": 0.000643}},
+                    "stopReason": "toolUse",
+                },
+            }),
+            json.dumps({
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "antigravity-cli",
+                    "model": "gemini-helium",
+                    "content": [{"type": "text", "text": "OMP BUILD OK"}],
+                    "usage": {"input": 60, "output": 10, "cacheRead": 2900, "cacheWrite": 0, "totalTokens": 2970, "cost": {"total": 0.00008}},
+                    "stopReason": "stop",
+                },
+            }),
+            json.dumps({"type": "agent_end", "messages": [], "isTerminal": True}),
+        ]
+        parsed = orchestrator.parse_omp_stream(("\n".join(lines)).encode("utf-16-le"))
+        self.assertEqual(parsed["init"]["session_id"], "sess-1")
+        self.assertEqual(parsed["init"]["model"], "gemini-helium")
+        self.assertEqual(parsed["init"]["provider"], "antigravity-cli")
+        self.assertEqual(parsed["result"]["turns"], 2)
+        self.assertEqual(parsed["tool_calls"], 2)
+        self.assertEqual(parsed["save_calls"], 1)
+        self.assertEqual(parsed["tokens"], 5964)
+        self.assertAlmostEqual(parsed["result"]["cost_usd"], 0.000723, places=6)
+        self.assertFalse(parsed["result"]["is_error"])
+        self.assertEqual(parsed["result"]["result"], "OMP BUILD OK")
+
+        err_line = json.dumps({
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "model": "gemini-helium",
+                "content": [],
+                "usage": {"input": 0, "output": 0, "totalTokens": 0, "cost": {"total": 0}},
+                "stopReason": "error",
+                "errorMessage": "ResourceExhausted (HTTP 429)",
+            },
+        }).encode("utf-8")
+        err_parsed = orchestrator.parse_omp_stream(err_line)
+        self.assertTrue(err_parsed["result"]["is_error"])
+        self.assertEqual(err_parsed["result"]["error"], "ResourceExhausted (HTTP 429)")
+
     def test_all_six_role_engine_cli_dry_runs(self) -> None:
         prof_path = REPO_ROOT / "examples/generic-code-repo/profile.json"
         with tempfile.TemporaryDirectory() as td:
@@ -1067,11 +1203,12 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             brief.write_text("Micro-fix typo in README docs.", encoding="utf-8")
             out_dir = tdp / "runs"
 
-            # Builder x (claude, codex, agy)
+            # Builder x (claude, codex, agy, omp)
             for eng, expected_model, expected_flag in (
                 ("claude", "claude-opus-5-6", "--strict-mcp-config"),
                 ("codex", "gpt-6.3-astra", "workspace-write"),
                 ("agy", "gemini-4-neon-high", "accept-edits"),
+                ("omp", "antigravity-cli/gemini-helium", "--no-tools"),
             ):
                 p = subprocess.run(
                     [
@@ -1086,11 +1223,12 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                 self.assertEqual(plan["model"], expected_model)
                 self.assertIn(expected_flag, plan["command"])
 
-            # Reviewer x (codex, claude, agy) for visual & binary
+            # Reviewer x (codex, claude, agy, omp) for visual & binary
             for eng, expected_model in (
                 ("codex", "gpt-6.3-astra"),
                 ("claude", "claude-opus-5-6"),
                 ("agy", "gemini-4-neon-high"),
+                ("omp", "antigravity-cli/gemini-helium"),
             ):
                 pv = subprocess.run(
                     [
@@ -1105,7 +1243,7 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                 self.assertEqual(plan_v["engine"], eng)
                 self.assertEqual(plan_v["model"], expected_model)
                 self.assertEqual(plan_v["image_count"], 1)
-                if eng in ("claude", "agy"):
+                if eng in ("claude", "agy", "omp"):
                     self.assertEqual(plan_v["image_delivery"], "prompt_read_tool")
 
                 pb = subprocess.run(

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """TRIAD-Orchestration — Model-agnostic, engine-swappable, usage-optimized Tri-Agent CLI engine.
 
-Roles (any host agent can act as Orchestrator; Builder & Reviewer support --engine claude|codex|agy):
+Roles (any host agent can act as Orchestrator; Builder & Reviewer support --engine claude|codex|agy|omp):
   - Orchestrator : coordinates, isolates briefs, captures neutral evidence, runs zero-taste mechanical tasks
-  - Builder CLI  : autonomous execution (Claude Code, Codex, or Antigravity CLI) with strict isolation & adaptive effort
-  - Reviewer CLI : isolated adversarial QA (Codex, Claude Code, or Antigravity CLI) with read-only & 2-pass enforcement
+  - Builder CLI  : autonomous execution (Claude Code, Codex, Antigravity CLI, or Oh-My-Pi CLI) with strict isolation & adaptive effort
+  - Reviewer CLI : isolated adversarial QA (Codex, Claude Code, Antigravity CLI, or Oh-My-Pi CLI) with read-only & 2-pass enforcement
 
 Zero external dependencies beyond Python 3.10+ standard library.
 """
@@ -77,7 +77,7 @@ DEFAULT_LOW_PATTERNS = [
     r"\blabel\b",
 ]
 
-SUPPORTED_ENGINES = ("claude", "codex", "agy")
+SUPPORTED_ENGINES = ("claude", "codex", "agy", "omp")
 
 EFFORT_ORDER = ("low", "medium", "high", "xhigh")
 
@@ -85,7 +85,32 @@ DEFAULT_ENGINE_MODELS = {
     "claude": "claude-opus-5-6",
     "codex": "gpt-6.3-astra",
     "agy": "gemini-4-neon-high",
+    "omp": "antigravity-cli/gemini-helium",
 }
+
+OMP_KNOWN_BUILTIN_TOOLS = frozenset(
+    {
+        "read",
+        "edit",
+        "write",
+        "bash",
+        "grep",
+        "glob",
+        "find",
+        "eval",
+        "task",
+        "wait",
+        "todo",
+        "web_search",
+        "lsp",
+        "ast_edit",
+        "ast_grep",
+        "debug",
+    }
+)
+OMP_BUILDER_DEFAULT_TOOLS = ("read", "edit", "write", "bash", "grep", "glob")
+OMP_REVIEWER_VISUAL_TOOLS = ("read", "grep", "glob")
+OMP_REVIEWER_BINARY_TOOLS = ("read", "grep", "glob", "bash")
 
 # Codex Reviewer runs ~11x cheaper per token than flagship Builder after --ignore-user-config,
 # so adaptive Codex reviews default to high (targeted) <-> xhigh (full/milestone/P0) for sharper QA.
@@ -474,6 +499,145 @@ def parse_agy_stream(raw: bytes) -> dict[str, Any]:
     }
 
 
+def _normalize_omp_tools(
+    tools: list[str] | tuple[str, ...] | None,
+    fallback: tuple[str, ...] = OMP_BUILDER_DEFAULT_TOOLS,
+) -> list[str]:
+    """Normalize tool allow-lists (including PascalCase Claude names) to valid OMP built-in tool names."""
+    if not tools:
+        return list(fallback)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tools:
+        tok = str(raw).strip().lower()
+        if tok in OMP_KNOWN_BUILTIN_TOOLS and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out or list(fallback)
+
+
+def parse_omp_stream(raw: bytes) -> dict[str, Any]:
+    """Parse NDJSON output emitted by `omp -p --mode json`."""
+    txt = decode_cli_log(raw)
+    init_info: dict[str, Any] = {}
+    turns = 0
+    tool_calls = 0
+    save_calls = 0
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    total_cache_write = 0
+    total_tokens = 0
+    total_cost = 0.0
+    saw_usage = False
+    last_text = ""
+    stop_reason = ""
+    error_msg: str | None = None
+    turn_end_seen = False
+
+    def _consume_assistant_msg(msg: dict[str, Any]) -> None:
+        nonlocal total_input, total_output, total_cache_read, total_cache_write
+        nonlocal total_tokens, total_cost, saw_usage, last_text, stop_reason, error_msg
+        if msg.get("model") and not init_info.get("model"):
+            init_info["model"] = msg.get("model")
+        if msg.get("provider") and not init_info.get("provider"):
+            init_info["provider"] = msg.get("provider")
+        if msg.get("api") and not init_info.get("api"):
+            init_info["api"] = msg.get("api")
+
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            u_in = int(usage.get("input") or 0)
+            u_out = int(usage.get("output") or 0)
+            u_cr = int(usage.get("cacheRead") or 0)
+            u_cw = int(usage.get("cacheWrite") or 0)
+            u_tot = int(usage.get("totalTokens") or (u_in + u_out + u_cr + u_cw))
+            if u_tot or u_in or u_out:
+                saw_usage = True
+            total_input += u_in
+            total_output += u_out
+            total_cache_read += u_cr
+            total_cache_write += u_cw
+            total_tokens += u_tot
+            cost_obj = usage.get("cost")
+            if isinstance(cost_obj, dict) and cost_obj.get("total") is not None:
+                total_cost += float(cost_obj.get("total") or 0.0)
+
+        text_parts: list[str] = []
+        for block in msg.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                piece = str(block.get("text") or "")
+                if piece:
+                    text_parts.append(piece)
+        if text_parts:
+            last_text = "".join(text_parts).strip()
+
+        if msg.get("stopReason"):
+            stop_reason = str(msg.get("stopReason"))
+        if msg.get("errorMessage"):
+            error_msg = str(msg.get("errorMessage"))
+
+    agent_end_messages: list[dict[str, Any]] = []
+    for line in txt.splitlines():
+        s = line.strip().lstrip("\ufeff")
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        t = obj.get("type")
+        if t == "session":
+            init_info["session_id"] = obj.get("id")
+            init_info["cwd"] = obj.get("cwd")
+        elif t == "tool_execution_end":
+            tool_calls += 1
+            tname = str(obj.get("toolName") or "")
+            if "save" in tname.lower():
+                save_calls += 1
+        elif t == "turn_end":
+            msg = obj.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                turn_end_seen = True
+                turns += 1
+                _consume_assistant_msg(msg)
+        elif t == "agent_end":
+            msgs = obj.get("messages")
+            if isinstance(msgs, list):
+                agent_end_messages = [m for m in msgs if isinstance(m, dict)]
+
+    # Fallback if a stream only emitted agent_end without turn_end events
+    if not turn_end_seen and agent_end_messages:
+        for msg in agent_end_messages:
+            if msg.get("role") == "assistant":
+                turns += 1
+                _consume_assistant_msg(msg)
+
+    is_error = (stop_reason == "error") or bool(error_msg)
+    usage_summary = {
+        "input_tokens": total_input,
+        "output_tokens": total_output,
+        "cache_read_tokens": total_cache_read,
+        "cache_write_tokens": total_cache_write,
+        "total_tokens": total_tokens,
+    }
+    return {
+        "init": init_info,
+        "result": {
+            "stop_reason": stop_reason,
+            "is_error": is_error,
+            "turns": turns,
+            "cost_usd": round(total_cost, 6) if saw_usage else None,
+            "error": error_msg,
+            "result": last_text,
+        },
+        "tool_calls": tool_calls,
+        "save_calls": save_calls,
+        "tokens": total_tokens if saw_usage else None,
+        "usage": usage_summary if saw_usage else {},
+    }
+
+
 def resolve_executable(name: str, env_override: str = "") -> str:
     if env_override and os.environ.get(env_override):
         return os.environ[env_override]
@@ -493,6 +657,13 @@ def resolve_executable(name: str, env_override: str = "") -> str:
             for cand in (
                 pathlib.Path.home() / ".local" / "bin" / "agy.exe",
                 pathlib.Path(os.environ.get("APPDATA", "")) / "npm" / "agy.cmd",
+            ):
+                if cand.exists():
+                    return str(cand)
+        if name == "omp":
+            for cand in (
+                pathlib.Path.home() / ".bun" / "bin" / "omp.exe",
+                pathlib.Path.home() / ".local" / "bin" / "omp.exe",
             ):
                 if cand.exists():
                     return str(cand)
@@ -729,6 +900,95 @@ def build_agy_reviewer_command(
     )
 
 
+def build_omp_command(
+    *,
+    model: str,
+    effort: str,
+    tools: list[str] | tuple[str, ...] | None = None,
+    strict_tools: bool = True,
+    only_mcp: list[str] | None = None,
+    ephemeral: bool = True,
+    no_extensions: bool = True,
+    no_skills: bool = True,
+    no_rules: bool = True,
+    no_context_files: bool = True,
+    no_lsp: bool = True,
+    no_title: bool = True,
+    no_judge: bool = True,
+    no_spotlight: bool = True,
+    omp_exe: str | None = None,
+) -> list[str]:
+    """Build Oh-My-Pi (`omp`) headless JSON-stream command with strict Rule 4 isolation."""
+    exe = omp_exe or resolve_executable("omp", "TRIAD_OMP_EXE")
+    cmd = [
+        exe,
+        "-p",
+        "--mode",
+        "json",
+        "--model",
+        model,
+        "--thinking",
+        effort,
+    ]
+    if ephemeral:
+        cmd.append("--no-session")
+    if no_extensions:
+        cmd.append("--no-extensions")
+    if no_skills:
+        cmd.append("--no-skills")
+    if no_rules:
+        cmd.append("--no-rules")
+    if no_context_files:
+        cmd.append("--no-context-files")
+    if no_lsp:
+        cmd.append("--no-lsp")
+    if no_title:
+        cmd.append("--no-title")
+    if no_judge:
+        cmd.append("--no-judge")
+    if no_spotlight:
+        cmd.append("--no-spotlight")
+    if strict_tools:
+        cmd.append("--no-tools")
+    elif only_mcp:
+        cmd += ["--only-mcp", ",".join(only_mcp)]
+    if tools:
+        cmd += ["--tools", ",".join(tools)]
+    return cmd
+
+
+def build_omp_reviewer_command(
+    *,
+    model: str,
+    effort: str,
+    pass_kind: str,
+    images: list[str] | None = None,
+    max_images: int = 8,
+    ephemeral: bool = True,
+    omp_exe: str | None = None,
+) -> list[str]:
+    """Build strictly read-only Oh-My-Pi (`omp`) CLI Reviewer command."""
+    validate_reviewer_images(pass_kind, images, max_images)
+    tools = OMP_REVIEWER_VISUAL_TOOLS if pass_kind == "visual" else OMP_REVIEWER_BINARY_TOOLS
+    return build_omp_command(
+        model=model,
+        effort=effort,
+        tools=tools,
+        strict_tools=True,
+        only_mcp=None,
+        ephemeral=ephemeral,
+        no_extensions=True,
+        no_skills=True,
+        no_rules=True,
+        no_context_files=True,
+        no_lsp=True,
+        no_title=True,
+        no_judge=True,
+        no_spotlight=True,
+        omp_exe=omp_exe,
+    )
+
+
 def append_ledger(ledger_path: pathlib.Path, entry: dict[str, Any]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     record = {"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(), **entry}
@@ -854,7 +1114,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         plan_extra["ignore_user_config"] = ignore_cfg
         plan_extra["ephemeral"] = ephemeral
         plan_extra["disallowed_tools_count"] = 0
-    else:  # agy
+    elif engine == "agy":
         agy_mode = str(bcfg.get("agy_mode", "accept-edits"))
         agy_settings = bcfg.get("agy_settings")
         agy_skip = bool(bcfg.get("agy_skip_permissions", False))
@@ -871,6 +1131,36 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         stdin_text = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
         plan_extra["agy_mode"] = agy_mode
         plan_extra["sandbox"] = True
+        plan_extra["disallowed_tools_count"] = 0
+    else:  # omp
+        ephemeral = (not args.no_ephemeral) and bool(bcfg.get("omp_ephemeral", True))
+        omp_tools = _normalize_omp_tools(
+            bcfg.get("omp_tools") or bcfg.get("allowed_tools"),
+            fallback=OMP_BUILDER_DEFAULT_TOOLS,
+        )
+        omp_only_mcp = bcfg.get("omp_only_mcp")
+        strict_tools = bool(bcfg.get("strict_mcp", True)) and not omp_only_mcp
+        omp_thinking = str(bcfg.get("omp_thinking") or effort) if (not args.effort and bcfg.get("omp_thinking") == "auto") else effort
+        cmd = build_omp_command(
+            model=model,
+            effort=omp_thinking,
+            tools=omp_tools,
+            strict_tools=strict_tools,
+            only_mcp=list(omp_only_mcp) if omp_only_mcp else None,
+            ephemeral=ephemeral,
+            no_extensions=bool(bcfg.get("omp_no_extensions", True)),
+            no_skills=bool(bcfg.get("disable_slash_commands", True)),
+            no_rules=bool(bcfg.get("omp_no_rules", True)),
+            no_context_files=bool(bcfg.get("omp_no_context_files", True)),
+            no_lsp=bool(bcfg.get("omp_no_lsp", True)),
+            no_title=True,
+            no_judge=(omp_thinking != "auto") and bool(bcfg.get("omp_no_judge", True)),
+            no_spotlight=bool(bcfg.get("omp_no_spotlight", True)),
+        )
+        plan_extra["omp_thinking"] = omp_thinking
+        plan_extra["omp_tools"] = omp_tools
+        plan_extra["strict_tools"] = strict_tools
+        plan_extra["ephemeral"] = ephemeral
         plan_extra["disallowed_tools_count"] = 0
 
     plan = {
@@ -943,7 +1233,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             "is_error": proc.returncode != 0,
             "final_md": str(final_md),
         }
-    else:  # agy
+    elif engine == "agy":
         stream_log.write_bytes(proc.stdout)
         parsed = parse_agy_stream(proc.stdout)
         res = parsed["result"]
@@ -964,6 +1254,33 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             "usage": parsed["usage"],
             "status": res.get("status"),
             "is_error": res.get("is_error", proc.returncode != 0),
+            "final_md": str(final_md),
+        }
+    else:  # omp
+        stream_log.write_bytes(proc.stdout)
+        parsed = parse_omp_stream(proc.stdout)
+        res = parsed["result"]
+        if res.get("result"):
+            final_md.write_text(res["result"], encoding="utf-8")
+        summary = {
+            "role": "builder",
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "omp_thinking": plan_extra["omp_thinking"],
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "turns": res.get("turns"),
+            "tool_calls": parsed["tool_calls"],
+            "save_calls": parsed["save_calls"],
+            "tokens": parsed["tokens"],
+            "cost_usd": res.get("cost_usd"),
+            "usage": parsed["usage"],
+            "ephemeral": plan_extra["ephemeral"],
+            "stop_reason": res.get("stop_reason"),
+            "error": res.get("error"),
+            "is_error": res.get("is_error", False) or (proc.returncode != 0),
             "final_md": str(final_md),
         }
 
@@ -1055,7 +1372,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         }
         if args.pass_kind == "visual":
             plan_extra["image_delivery"] = "prompt_read_tool"
-    else:  # agy
+    elif engine == "agy":
         readonly_settings = build_agy_readonly_settings(args.pass_kind)
         cmd = build_agy_reviewer_command(
             model=model,
@@ -1068,6 +1385,24 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         plan_extra = {
             "readonly_settings": readonly_settings,
             "zero_user_mcp": True,
+        }
+        if args.pass_kind == "visual":
+            plan_extra["image_delivery"] = "prompt_read_tool"
+    else:  # omp
+        cmd = build_omp_reviewer_command(
+            model=model,
+            effort=effort,
+            pass_kind=args.pass_kind,
+            images=args.images,
+            max_images=max_images,
+            ephemeral=ephemeral,
+        )
+        plan_extra = {
+            "strict_tools": True,
+            "omp_tools": list(OMP_REVIEWER_VISUAL_TOOLS if args.pass_kind == "visual" else OMP_REVIEWER_BINARY_TOOLS),
+            "zero_user_mcp": True,
+            "zero_stop_hooks": True,
+            "ephemeral": ephemeral,
         }
         if args.pass_kind == "visual":
             plan_extra["image_delivery"] = "prompt_read_tool"
@@ -1108,7 +1443,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             parts.append(format_image_read_appendix(args.images, "Read"))
         parts.append(prompt_text)
         stdin_text = "\n\n".join(parts)
-    else:  # agy
+    elif engine == "agy":
         agy_settings_file.write_text(json.dumps(readonly_settings, indent=2) + "\n", encoding="utf-8")
         guard = (
             "SYSTEM GUARD: Read-only Reviewer audit (--mode plan with deny write/mcp/web settings). "
@@ -1120,6 +1455,16 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         parts.append(prompt_text)
         full_prompt = "\n\n".join(parts)
         stdin_text = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+    else:  # omp
+        guard = (
+            "SYSTEM GUARD: Read-only Reviewer audit (--no-tools allow-list, --no-extensions, --no-skills). "
+            "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly."
+        )
+        parts = [guard]
+        if args.pass_kind == "visual":
+            parts.append(format_image_read_appendix(args.images, "read"))
+        parts.append(prompt_text)
+        stdin_text = "\n\n".join(parts)
 
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -1175,7 +1520,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "full_len": len(final_text),
             "full_md": str(full_md),
         }
-    else:  # agy
+    elif engine == "agy":
         stream_log.write_bytes(proc.stdout)
         parsed = parse_agy_stream(proc.stdout)
         res = parsed["result"]
@@ -1195,6 +1540,32 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "usage": parsed["usage"],
             "status": res.get("status"),
             "is_error": res.get("is_error", proc.returncode != 0),
+            "full_len": len(final_text),
+            "full_md": str(full_md),
+        }
+    else:  # omp
+        stream_log.write_bytes(proc.stdout)
+        parsed = parse_omp_stream(proc.stdout)
+        res = parsed["result"]
+        final_text = str(res.get("result") or "")
+        full_md.write_text(final_text, encoding="utf-8")
+        summary = {
+            "role": role_key,
+            "engine": engine,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "rc": proc.returncode,
+            "duration_sec": dur,
+            "turns": res.get("turns"),
+            "tool_calls": parsed["tool_calls"],
+            "tokens": parsed["tokens"],
+            "cost_usd": res.get("cost_usd"),
+            "usage": parsed["usage"],
+            "ephemeral": ephemeral,
+            "stop_reason": res.get("stop_reason"),
+            "error": res.get("error"),
+            "is_error": res.get("is_error", False) or (proc.returncode != 0),
             "full_len": len(final_text),
             "full_md": str(full_md),
         }
@@ -1266,7 +1637,7 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--out-dir", required=True)
     pb.add_argument("--workdir", default=".")
     pb.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
-    pb.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Builder (claude, codex, agy)")
+    pb.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Builder (claude, codex, agy, omp)")
     pb.add_argument("--model", default=None)
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pb.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
@@ -1284,7 +1655,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--pass", dest="pass_kind", choices=["visual", "binary"], required=True)
     pr.add_argument("--workdir", default=".")
     pr.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
-    pr.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Reviewer (codex, claude, agy)")
+    pr.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Reviewer (codex, claude, agy, omp)")
     pr.add_argument("--model", default=None)
     pr.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pr.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
