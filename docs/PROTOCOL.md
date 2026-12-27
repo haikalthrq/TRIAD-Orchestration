@@ -21,7 +21,7 @@ Over-specifying Builder prompts with rigid micro-recipes suppresses creative/eng
 - Keep Builder briefs **concise (~1 page max)**:
   1. Target repository/artifact & backup pointer,
   2. Non-negotiable safety boundaries & project invariants,
-  3. Verbatim human goals + canonical references,
+  3. Verbatim human goals + canonical references (for visual-parity / design-matching / 3D-reconstruction tasks, bundle canonical references into **1 compact Reference Board `<=1280px`** and explicitly require the Builder to inspect it first instead of relying on transcribed measurements alone),
   4. Unfiltered Reviewer defect list (if iterating),
   5. Optional **Factual Context Index** — raw file/instance paths, counts, and existing materials gathered in 1 read-only Orchestrator query (saves 30–50 exploration turns **without** dictating solutions).
 - **Forbidden:** Step-by-step micro-recipes, hardcoded coordinates/layouts that bypass Builder inspection, or biased framing.
@@ -34,6 +34,7 @@ Mixing visual/UX critique and deep technical/binary audits into one Reviewer cal
 
 1. **Pass 1 — Pure Visual / UX Adversarial Diff:**
    - Attach **at most 4–8 neutral screenshots** (target `2–4` for micro-fixes, `4–6` for full diffs), resized to `1024–1280px` JPEG via `core/make_contact_sheet.py`.
+   - **Ground-Truth Reference Parity:** For visual-parity, mockup-matching, or 3D-reconstruction tasks, reserve `1–2` of the `<=8` image slots for the canonical **Reference Board** and/or a **`--pair REF CANDIDATE`** side-by-side sheet (`core/make_contact_sheet.py --pair ...`) so candidate screenshots never crowd out ground-truth comparison.
    - Label captures strictly by **neutral viewpoint/state** (e.g., `view_01_desktop_home.jpg`, `view_02_portal_front.jpg`), never flattering claims.
    - **Forbidden in Pass 1:** Builder self-reports, contracts, telemetry logs, or code/binary checklists.
    - **Mandate:** Treat the output as **wrong until proven faithful**.

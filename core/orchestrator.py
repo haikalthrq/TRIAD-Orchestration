@@ -477,6 +477,41 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
     }
 
 
+QUOTA_ERROR_PATTERNS = (
+    re.compile(r"(?:you['’]ve\s+hit\s+your\s+(?:usage\s+)?limit|usage\s+limit\s+(?:reached|exceeded))", re.IGNORECASE),
+    re.compile(r"\b(?:resource_exhausted|insufficient_quota|quota\s+exceeded)\b", re.IGNORECASE),
+    re.compile(r"\b(?:http[/ ]?1?\.?\d?\s*)?429\b[^\n]{0,80}\b(?:too\s+many\s+requests|rate[\s_-]?limit|quota|exhausted)\b", re.IGNORECASE),
+    re.compile(r"\b(?:rate[\s_-]?limit\s+(?:exceeded|reached|error)|too\s+many\s+requests|credit\s+balance\s+is\s+too\s+low)\b", re.IGNORECASE),
+)
+
+RETRY_HINT_PATTERN = re.compile(
+    r"(?:"
+    r"try\s+again\s+(?:at|in|after)\s+[^\n\r.!?;\"\\}]+"
+    r"|retry\s+(?:in|after)\s+[^\n\r.!?;\"\\}]+"
+    r"|resets?\s+(?:at|in)\s+[^\n\r.!?;\"\\}]+"
+    r"|resets?\s+\d[^\n\r.!?;\"\\}]*"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_quota_error(raw: bytes | str) -> dict[str, Any]:
+    """Detect CLI quota/rate-limit failures across claude/codex/agy/omp logs and extract any retry hint."""
+    txt = decode_cli_log(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+    tail = txt[-12000:] if len(txt) > 12000 else txt
+    for pat in QUOTA_ERROR_PATTERNS:
+        m = pat.search(tail)
+        if m:
+            out: dict[str, Any] = {"error_kind": "quota_exceeded"}
+            # Search near the match first, then tail, for a concrete retry window hint
+            window = tail[max(0, m.start() - 120) : min(len(tail), m.end() + 240)]
+            hm = RETRY_HINT_PATTERN.search(window) or RETRY_HINT_PATTERN.search(tail)
+            if hm:
+                out["retry_hint"] = hm.group(0).strip()
+            return out
+    return {}
+
+
 def parse_codex_log(raw: bytes, out_md_path: pathlib.Path | None = None) -> dict[str, Any]:
     txt = decode_cli_log(raw).replace("\r\n", "\n")
     toks = re.findall(r"tokens used\s+([\d,]+)", txt)
@@ -1432,6 +1467,12 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             "final_md": str(final_md),
         }
 
+    if proc.returncode != 0 or summary.get("is_error"):
+        qinfo = detect_quota_error(proc.stdout)
+        if qinfo:
+            summary.update(qinfo)
+            summary["is_error"] = True
+
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
     print(json.dumps(summary, indent=2))
@@ -1729,6 +1770,12 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "full_len": len(final_text),
             "full_md": str(full_md),
         }
+
+    if proc.returncode != 0 or summary.get("is_error"):
+        qinfo = detect_quota_error(proc.stdout)
+        if qinfo:
+            summary.update(qinfo)
+            summary["is_error"] = True
 
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)

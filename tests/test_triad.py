@@ -1685,6 +1685,125 @@ class TestHookIsolationVanillaWebAndSandboxGuards(unittest.TestCase):
             self.assertIn("sandbox_env_hint", res_posix["custom_verifier"])
 
 
+class TestQuotaDetectionAndComparisonSheet(unittest.TestCase):
+    def test_detect_quota_error_across_cli_engines(self) -> None:
+        codex_log = (
+            b"codex\nChecked hashes.\n"
+            b"ERROR: You\xe2\x80\x99ve hit your usage limit. Upgrade to Pro, or try again at 5:43 PM.\n"
+            b"tokens used\n101,580\n"
+        )
+        q_codex = orchestrator.detect_quota_error(codex_log)
+        self.assertEqual(q_codex.get("error_kind"), "quota_exceeded")
+        self.assertIn("5:43 PM", q_codex.get("retry_hint", ""))
+
+        agy_log = "HTTP 429 RESOURCE_EXHAUSTED: Quota exceeded. Retry after 45s."
+        q_agy = orchestrator.detect_quota_error(agy_log)
+        self.assertEqual(q_agy.get("error_kind"), "quota_exceeded")
+        self.assertIn("45s", q_agy.get("retry_hint", ""))
+
+        claude_log = "Error: Your credit balance is too low to access the API."
+        q_claude = orchestrator.detect_quota_error(claude_log)
+        self.assertEqual(q_claude.get("error_kind"), "quota_exceeded")
+
+        # Claude NDJSON subscription limit (without the word "usage") must stop retry_hint before JSON delimiters
+        claude_ndjson = json.dumps(
+            {"type": "result", "is_error": True, "result": "You've hit your limit · resets 5pm (UTC)"}
+        )
+        q_sub = orchestrator.detect_quota_error(claude_ndjson)
+        self.assertEqual(q_sub.get("error_kind"), "quota_exceeded")
+        self.assertEqual(q_sub.get("retry_hint"), "resets 5pm (UTC)")
+        self.assertNotIn('"', q_sub.get("retry_hint", ""))
+        self.assertNotIn("}", q_sub.get("retry_hint", ""))
+
+        normal_review = "Pass 2 verdict: PASS. Addressed rate limiting in middleware/api.py."
+        self.assertEqual(orchestrator.detect_quota_error(normal_review), {})
+
+    def test_reviewer_quota_failure_records_error_kind_and_retry_hint_in_ledger(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "prompt.md"
+            prompt.write_text("Audit binary invariants cleanly.", encoding="utf-8")
+            out_dir = root / "out"
+            ledger = root / "ledger.jsonl"
+
+            fake_proc = subprocess.CompletedProcess(
+                args=["codex"],
+                returncode=1,
+                stdout=(
+                    b"codex\nPartial audit note.\n"
+                    b"ERROR: You've hit your usage limit. Upgrade to Pro or try again at 5:43 PM.\n"
+                    b"tokens used\n42,100\n"
+                ),
+            )
+            with mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), mock.patch.object(
+                orchestrator.subprocess, "run", return_value=fake_proc
+            ):
+                rc = orchestrator.main(
+                    [
+                        "reviewer",
+                        "--engine", "codex",
+                        "--pass", "binary",
+                        "--effort", "high",
+                        "--prompt", str(prompt),
+                        "--out-dir", str(out_dir),
+                        "--workdir", str(root),
+                        "--profile", str(REPO_ROOT / "examples/generic-code-repo/profile.json"),
+                        "--ledger", str(ledger),
+                        "--run-name", "quota_test",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            entries = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["error_kind"], "quota_exceeded")
+            self.assertIn("5:43 PM", entries[0]["retry_hint"])
+            self.assertTrue(entries[0]["is_error"])
+            self.assertEqual(entries[0]["tokens"], 42100)
+
+    def test_make_contact_sheet_pair_mode_standalone_and_combined(self) -> None:
+        from PIL import Image
+        from core import make_contact_sheet
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ref1 = root / "ref_front.png"
+            cand1 = root / "cand_front.png"
+            extra = root / "view_01.png"
+            Image.new("RGB", (800, 600), (200, 50, 50)).save(ref1)
+            Image.new("RGB", (960, 540), (50, 120, 210)).save(cand1)
+            Image.new("RGB", (1400, 788), (80, 180, 90)).save(extra)
+
+            # Standalone --pair without --inputs
+            out_pair_only = root / "out_pair"
+            rc = make_contact_sheet.main(
+                ["--pair", str(ref1), str(cand1), "--out-dir", str(out_pair_only), "--pair-width", "320"]
+            )
+            self.assertEqual(rc, 0)
+            cmp_img = out_pair_only / "compare_pair.jpg"
+            self.assertTrue(cmp_img.is_file())
+            with Image.open(cmp_img) as im:
+                self.assertEqual(im.size[0], 2 * 320 + 3 * 12)
+                self.assertGreater(im.size[1], 200)
+
+            # Combined --inputs and --pair (including long filename label truncation without leaking handles)
+            long_ref = root / ("ref_" + "long_scene_name_" * 5 + ".png")
+            Image.new("RGB", (800, 600), (180, 70, 60)).save(long_ref)
+            out_both = root / "out_both"
+            rc2 = make_contact_sheet.main(
+                [
+                    "--inputs", str(extra),
+                    "--pair", str(long_ref), str(cand1),
+                    "--out-dir", str(out_both),
+                    "--pair-out", str(out_both / "h2h.jpg"),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertTrue((out_both / "contact_sheet.jpg").is_file())
+            self.assertTrue((out_both / "h2h.jpg").is_file())
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET

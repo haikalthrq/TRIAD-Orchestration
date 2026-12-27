@@ -2,7 +2,7 @@
 
 **Target Repository:** `<absolute-or-relative-repo-path>`
 **Backup / Rollback Point:** `<backup-path-or-git-tag>`
-**Canonical References (Inspect Directly):** `<list-of-specs-or-reference-images>`
+**Canonical References (Inspect Directly First):** `<list-of-specs-or-compact-1280px-reference-board.jpg>` *(for visual-parity tasks, always attach 1 compact Reference Board instead of text-only dimensions)*
 **Prior Unfiltered Reviewer Defects (if iterating):** `<path-to-codex_pass1_full.md / codex_pass2_full.md>`
 
 ---
