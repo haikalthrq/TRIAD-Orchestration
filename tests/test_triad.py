@@ -3056,6 +3056,179 @@ class TestP2ClassifierTimeoutAndWorkflowState(unittest.TestCase):
                 self.assertEqual(s3["recommended_next_action"], "re_review_artifact_drifted")
 
 
+class TestMaxEffortAndDirectedBuilderMode(unittest.TestCase):
+    def test_max_effort_range_mapping_escalation_and_cli_dry_run(self) -> None:
+        self.assertEqual(orchestrator.EFFORT_ORDER, ("low", "medium", "high", "xhigh", "max"))
+
+        prof = {"builder": {"engine": "codex", "effort_ranges": {"codex": ["high", "max"]}}}
+        # 3-tier span ["high", "max"] maps low->high, medium->xhigh, high->max
+        dec_low = orchestrator.classify_effort("Polish tooltip wording and spacing", role="builder", profile=prof, engine="codex")
+        self.assertEqual(dec_low.effort, "high")
+        self.assertFalse(dec_low.mechanical_low)
+
+        dec_med = orchestrator.classify_effort("Refactor state management and add regression tests", role="builder", profile=prof, engine="codex")
+        self.assertEqual(dec_med.effort, "xhigh")
+
+        dec_hi = orchestrator.classify_effort("Full architectural overhaul with database migration", role="builder", profile=prof, engine="codex")
+        self.assertEqual(dec_hi.effort, "max")
+
+        # Pure zero-taste mechanical edits still enforce low even under high..max range
+        dec_mech = orchestrator.classify_effort("Rename variable foo to bar and remove unused imports", role="builder", profile=prof, engine="codex")
+        self.assertEqual(dec_mech.effort, "low")
+        self.assertTrue(dec_mech.mechanical_low)
+
+        # Escalating from xhigh promotes cleanly to max
+        dec_esc = orchestrator.classify_effort(
+            "Polish tooltip wording", role="builder", escalated_from="xhigh", profile=prof, engine="codex"
+        )
+        self.assertEqual(dec_esc.effort, "max")
+
+        with tempfile.TemporaryDirectory() as td:
+            prompt = pathlib.Path(td) / "brief.md"
+            prompt.write_text("Refactor multi-file API module with regression tests.", encoding="utf-8")
+            prof_path = pathlib.Path(td) / "profile.json"
+            prof_path.write_text(json.dumps(prof), encoding="utf-8")
+
+            p_auto = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out"),
+                    "--profile", str(prof_path), "--engine", "codex", "--tier", "auto", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_auto = json.loads(p_auto.stdout)
+            self.assertEqual(plan_auto["effort"], "xhigh")
+            self.assertEqual(plan_auto["effort_range"], ["high", "max"])
+            self.assertEqual(plan_auto["guidance_mode"], "autonomous")
+            self.assertEqual(plan_auto["timeout_sec"], 1800)
+
+            p_max = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out"),
+                    "--profile", str(prof_path), "--engine", "codex", "--effort", "max", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_max = json.loads(p_max.stdout)
+            self.assertEqual(plan_max["effort"], "max")
+            self.assertEqual(plan_max["command"][plan_max["command"].index("--effort") + 1], "max")
+
+            p_rev_max = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--pass", "binary", "--prompt", str(prompt),
+                    "--out-dir", str(pathlib.Path(td) / "out_r"),
+                    "--profile", str(prof_path), "--engine", "codex", "--effort", "max", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_rev_max = json.loads(p_rev_max.stdout)
+            self.assertEqual(plan_rev_max["effort"], "max")
+            self.assertEqual(plan_rev_max["command"][plan_rev_max["command"].index("--effort") + 1], "max")
+
+    def test_directed_builder_guidance_mode_injects_guard_and_tightens_timeout_across_engines(self) -> None:
+        self.assertEqual(orchestrator.resolve_builder_guidance_mode(None, {}), "autonomous")
+        self.assertEqual(orchestrator.resolve_builder_guidance_mode(None, {"guidance_mode": "directed"}), "directed")
+        self.assertEqual(orchestrator.resolve_builder_guidance_mode("autonomous", {"guidance_mode": "directed"}), "autonomous")
+        with self.assertRaises(ValueError):
+            orchestrator.resolve_builder_guidance_mode("invalid_mode", {})
+
+        with tempfile.TemporaryDirectory() as td:
+            prompt_text = "Blueprint: update foo.py step 1 then step 2."
+            prompt = pathlib.Path(td) / "brief.md"
+            prompt.write_text(prompt_text, encoding="utf-8")
+            lock_dir = pathlib.Path(td) / "locks"
+
+            directed_prof = {
+                "builder": {
+                    "engine": "codex",
+                    "guidance_mode": "directed",
+                    "directed_max_sanity_checks": 1,
+                    "directed_max_retries": 2,
+                }
+            }
+            prof_path = pathlib.Path(td) / "directed.profile.json"
+            prof_path.write_text(json.dumps(directed_prof), encoding="utf-8")
+
+            # Dry-run checks default directed timeout (900s) and explicit --timeout override
+            p_dry = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out"),
+                    "--profile", str(prof_path), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            dry_plan = json.loads(p_dry.stdout)
+            self.assertEqual(dry_plan["guidance_mode"], "directed")
+            self.assertEqual(dry_plan["timeout_sec"], 900)
+
+            p_override = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out"),
+                    "--profile", str(prof_path), "--timeout", "1200", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            self.assertEqual(json.loads(p_override.stdout)["timeout_sec"], 1200)
+
+            # Verify stdin guard injection across all 4 engines in directed mode and non-injection in autonomous mode
+            engine_payloads = {
+                "claude": json.dumps({"type": "result", "is_error": False, "num_turns": 1, "total_cost_usd": 0.05, "result": "ok"}).encode(),
+                "codex": b"tokens used\n1200\nok\n",
+                "agy": json.dumps({"event": "result", "result": {"status": "SUCCESS", "num_turns": 1, "response": "ok", "usage": {"total_tokens": 500}}}).encode(),
+                "omp": json.dumps({"type": "turn_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "ok"}], "usage": {"totalTokens": 500}}}).encode(),
+            }
+            for eng, fake_stdout in engine_payloads.items():
+                captured_stdin: list[bytes] = []
+
+                def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    captured_stdin.append(kwargs.get("input") or b"")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=fake_stdout)
+
+                with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False), \
+                     mock.patch.object(orchestrator, "resolve_executable", return_value=eng), \
+                     mock.patch.object(orchestrator.subprocess, "run", side_effect=fake_run):
+                    rc = orchestrator.main([
+                        "builder", "--engine", eng, "--effort", "high",
+                        "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / f"out_{eng}"),
+                        "--workdir", td, "--profile", str(prof_path),
+                    ])
+                self.assertEqual(rc, 0, f"Engine {eng} failed in directed mode")
+                sent = captured_stdin[0].decode("utf-8")
+                if eng == "agy":
+                    sent = json.loads(sent)["message"]["content"]
+                self.assertIn("DIRECTED EXECUTION MODE (anti-loop)", sent, f"Guard missing for {eng}")
+                self.assertIn("at most 2 focused repair attempt(s)", sent, f"Retry count missing for {eng}")
+                self.assertTrue(sent.endswith(prompt_text), f"Original brief altered for {eng}")
+
+            # Autonomous mode leaves stdin untouched byte-for-byte
+            captured_auto: list[bytes] = []
+
+            def fake_run_auto(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                captured_auto.append(kwargs.get("input") or b"")
+                return subprocess.CompletedProcess(cmd, 0, stdout=engine_payloads["codex"])
+
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False), \
+                 mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), \
+                 mock.patch.object(orchestrator.subprocess, "run", side_effect=fake_run_auto):
+                rc_auto = orchestrator.main([
+                    "builder", "--engine", "codex", "--effort", "medium",
+                    "--guidance-mode", "autonomous",
+                    "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out_auto"),
+                    "--workdir", td, "--profile", str(prof_path),
+                ])
+            self.assertEqual(rc_auto, 0)
+            self.assertEqual(captured_auto[0].decode("utf-8"), prompt_text)
+
+        ps1_text = (REPO_ROOT / "core/invoke_agents.ps1").read_text(encoding="utf-8")
+        self.assertIn("'max'", ps1_text)
+        self.assertIn("--guidance-mode", ps1_text)
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET

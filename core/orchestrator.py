@@ -156,7 +156,12 @@ DEFAULT_MECHANICAL_PATTERNS = [
 
 SUPPORTED_ENGINES = ("claude", "codex", "agy", "omp")
 
-EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+
+BUILDER_GUIDANCE_MODES = ("autonomous", "directed")
+DEFAULT_DIRECTED_BUILDER_TIMEOUT_SEC = 900
+DEFAULT_DIRECTED_MAX_SANITY_CHECKS = 1
+DEFAULT_DIRECTED_MAX_RETRIES = 1
 
 DEFAULT_ENGINE_MODELS = {
     "claude": "claude-opus-5-6",
@@ -251,6 +256,36 @@ DEFAULT_REVIEWER_TIMEOUT_SEC = 900
 DEFAULT_TIMEOUT_GRACE_SEC = 10
 
 _REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def resolve_builder_guidance_mode(cli_mode: str | None, bcfg: dict[str, Any] | None) -> str:
+    """Resolve builder brief execution style: 'autonomous' (Rule 1 default) or 'directed' (anti-loop)."""
+    raw = cli_mode if cli_mode is not None and str(cli_mode).strip() else (bcfg or {}).get("guidance_mode")
+    mode = str(raw or "autonomous").strip().lower()
+    if mode not in BUILDER_GUIDANCE_MODES:
+        raise ValueError(
+            f"Invalid builder guidance_mode {mode!r}: expected one of {BUILDER_GUIDANCE_MODES}"
+        )
+    return mode
+
+
+def build_directed_builder_guard(
+    *,
+    max_sanity_checks: int = DEFAULT_DIRECTED_MAX_SANITY_CHECKS,
+    max_retries: int = DEFAULT_DIRECTED_MAX_RETRIES,
+) -> str:
+    """Return a concise, model-agnostic anti-loop system guard for directed Builder passes."""
+    sanity = max(1, int(max_sanity_checks))
+    retries = max(0, int(max_retries))
+    return (
+        "SYSTEM GUARD: DIRECTED EXECUTION MODE (anti-loop). "
+        "Follow the Orchestrator's specification, target file list, and ordered steps strictly. "
+        "Do NOT free-roam, invent speculative architecture, or edit files outside the named scope "
+        "unless strictly required to resolve a direct import, type, or syntax error caused by your change. "
+        f"Run at most {sanity} quick sanity check(s) on the listed verification command. "
+        f"If it fails, make at most {retries} focused repair attempt(s) and re-check once; "
+        "if still failing or blocked, STOP immediately and report the exact failure output and changed files without looping."
+    )
 
 
 def resolve_effort_range(
@@ -917,7 +952,7 @@ def classify_effort(
     profile: dict[str, Any] | None = None,
     engine: str | None = None,
 ) -> EffortDecision:
-    """Deterministically classify task workload into low / medium / high / xhigh."""
+    """Deterministically classify task workload into low / medium / high / xhigh / max."""
     prof = profile or {}
     signals_cfg = prof.get("effort_signals", {})
 
@@ -2165,12 +2200,18 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     if ambiguous_effort:
         print(
             f"WARNING: AMBIGUOUS_EFFORT_SIGNAL — no known workload signals matched; using safe fallback effort={effort}. "
-            "Pass --effort low|medium|high if you know the exact complexity.",
+            "Pass --effort low|medium|high|xhigh|max if you know the exact complexity.",
             file=sys.stderr,
         )
 
+    guidance_mode = resolve_builder_guidance_mode(getattr(args, "guidance_mode", None), bcfg)
+    default_timeout = (
+        DEFAULT_DIRECTED_BUILDER_TIMEOUT_SEC
+        if guidance_mode == "directed"
+        else DEFAULT_BUILDER_TIMEOUT_SEC
+    )
     timeout_raw = getattr(args, "timeout", None)
-    timeout_sec = int(bcfg.get("timeout_sec", DEFAULT_BUILDER_TIMEOUT_SEC)) if timeout_raw is None else int(timeout_raw)
+    timeout_sec = int(bcfg.get("timeout_sec", default_timeout)) if timeout_raw is None else int(timeout_raw)
     timeout_grace = int(getattr(args, "timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC) or DEFAULT_TIMEOUT_GRACE_SEC)
     state_file = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
 
@@ -2203,7 +2244,16 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     ws_lock = WorkspaceLock(args.workdir, role="builder", engine=engine, run_id=run_id)
     use_lock = not bool(getattr(args, "no_lock", False))
 
-    stdin_text = prompt_text
+    if guidance_mode == "directed":
+        directed_guard = build_directed_builder_guard(
+            max_sanity_checks=int(bcfg.get("directed_max_sanity_checks", DEFAULT_DIRECTED_MAX_SANITY_CHECKS)),
+            max_retries=int(bcfg.get("directed_max_retries", DEFAULT_DIRECTED_MAX_RETRIES)),
+        )
+        effective_prompt_text = f"{directed_guard}\n\n{prompt_text}"
+    else:
+        effective_prompt_text = prompt_text
+
+    stdin_text = effective_prompt_text
     plan_extra: dict[str, Any] = {}
     if engine == "claude":
         setting_sources = getattr(args, "setting_sources", None) or bcfg.get("setting_sources")
@@ -2256,7 +2306,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             wsl_distro=str(agy_wsl) if agy_wsl else None,
             wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if agy_wsl else None,
         )
-        stdin_text = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
+        stdin_text = json.dumps({"event": "user", "message": {"content": effective_prompt_text}}, ensure_ascii=False) + "\n"
         plan_extra["agy_mode"] = agy_mode
         plan_extra["sandbox"] = True
         if agy_wsl:
@@ -2304,6 +2354,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     plan = {
         "role": "builder",
         "mode": active_mode,
+        "guidance_mode": guidance_mode,
         "engine": engine,
         "run_id": run_id,
         "run_artifacts_dir": str(run_artifacts_dir),
@@ -2473,6 +2524,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
             }
 
+        summary["guidance_mode"] = guidance_mode
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
@@ -3220,8 +3272,14 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--mode", default=None, help="Optional builder sub-mode from profile builder.modes (e.g., 'playtest' for read-only Play Solo QA)")
     pb.add_argument("--model", default=None)
     pb.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
-    pb.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
-    pb.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
+    pb.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pb.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
+    pb.add_argument(
+        "--guidance-mode",
+        choices=list(BUILDER_GUIDANCE_MODES),
+        default=None,
+        help="Builder execution style: 'autonomous' (default, Rule 1) or 'directed' (strict blueprint execution with anti-loop guard and 900s default timeout)",
+    )
     pb.add_argument("--mcp-config", default=None)
     pb.add_argument(
         "--setting-sources",
@@ -3253,8 +3311,8 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Reviewer (codex, claude, agy, omp)")
     pr.add_argument("--model", default=None)
     pr.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
-    pr.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
-    pr.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
+    pr.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pr.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
     pr.add_argument("--images", nargs="*", default=[])
     pr.add_argument(
         "--scope",
@@ -3299,7 +3357,7 @@ def main(argv: list[str] | None = None) -> int:
     pc.add_argument("--prompt", required=True)
     pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary"], default="builder")
     pc.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="Optional engine to apply engine-specific effort range (e.g. codex -> medium..high)")
-    pc.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
+    pc.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
     pc.add_argument("--workdir", default=".")
     pc.add_argument("--profile", default=None, help="Path to profile.json, 'auto', or omit to use <workdir>/.triad/profile.json")
     pc.set_defaults(func=_cmd_classify)
