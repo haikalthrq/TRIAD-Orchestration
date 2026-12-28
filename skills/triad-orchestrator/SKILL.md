@@ -15,19 +15,20 @@ Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude C
    - Profile resolution is automatic when `--profile` is omitted: `$TRIAD_PROFILE` → unique repo-local `.runtime/triad*.profile.json` → repo `.triad/profile.json` → `~/.config/triad/default.profile.json` → core defaults (walking up to the Git root when invoked from nested subdirectories).
    - Run `triad init --repo <repo>` (or `--stdout` / `--profile auto` for read-only discovery; detects multi-stack repos and zero-build vanilla `web-static` dashboards too) whenever a repo needs stack-specific verifier/guard discovery.
    - Inspect `workflow.visual_pass_applicable` and `verifier.command` from the active/discovered profile: skip browser/screenshot Pass 1 when the repo has no visual/UI surface (or when UI files were untouched), and run Pass 2 technical verification only.
-1. **Backup & Read-Only Discovery (Factual Context Index):**
+1. **Backup & Read-Only Discovery (Factual Context Index — Orchestrator):**
    - Create a local checkpoint/backup if modifying binary or non-Git artifacts.
-   - Run **1 fast read-only discovery command** to collect raw paths, counts, or existing symbols.
-   - Execute purely deterministic, zero-taste mechanical tasks directly (`$0` Builder quota).
-2. **Write a Lean ~1-Page Builder Brief (Rule 1):**
-   - Limit each session to `<= 2–3` focused targets (~20–60 turns).
+   - Run **1 fast read-only discovery query** to collect raw paths, symbols, counts, or configs for the **Factual Context Index** (saves Builder exploration turns across any stack without dictating *HOW*).
+   - Keep the Orchestrator strictly non-mutating on project deliverables: route even deterministic, zero-taste mechanical edits (renaming, deleting duplicates/unused items, moving/reparenting files, single-constant bumps) through **Builder** with **mandatory `effort = low` regardless of model/engine** (auto-enforced under `--tier auto`).
+2. **Write a Lean ~1-Page Builder Brief (Rule 1 — Orchestrator):**
+   - Limit each session to `<= 2–3` focused targets (~20–50 turns).
    - Include only: target repo/artifact, safety invariants, verbatim user goals + canonical references (on visual-parity tasks, pack canonical references into **1 compact `<=1280px` Reference Board** and have Builder inspect it first), unfiltered prior defects, and the read-only Factual Context Index. Never dictate micro-recipes.
-   - If a task mixes cosmetic (`low`) and heavy engineering (`medium`) work, split it into 2 short sessions.
+   - Instruct Builder to perform at most **1× quick sanity check before save** suited to the stack (compile/typecheck/smoke check, or <=1 final capture per changed view) and leave full verification/audits to Orchestrator + Reviewer.
+   - If a task mixes mechanical/cosmetic (`low`) and heavy engineering (`medium`) work, split it into 2 short sessions.
 3. **Run Builder via `triad builder --tier auto` (`--engine claude | codex | agy | omp`):**
    - Defaults to `claude` (`--strict-mcp-config`, `--no-chrome`, `--disable-slash-commands`, `--disallowedTools`; pass `--disable-user-hooks` or set `builder.disable_user_hooks: true` if user hooks in `~/.claude/settings.json` conflict with stripped MCPs).
    - Also supports `codex` (`-s workspace-write`), `agy` (`--mode accept-edits --sandbox`, native or Windows→WSL via `agy_wsl_distro` / `TRIAD_AGY_WSL_DISTRO`), and `omp` (`-p --mode json --no-tools --tools read,edit,write,bash,grep,glob --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-session`).
-   - Supports adaptive `--effort` (`low`/`medium`/`high`/`xhigh`), cross-engine-safe `models_by_tier` routing, and named Executor sub-modes (`--mode playtest`) with no artificial USD hard cap.
-   - Maintain single-writer exclusivity: never mutate the target workspace/tool while Builder is running.
+   - Supports adaptive `--effort` (`low`/`medium`/`high`/`xhigh`), mandatory `effort = low` for zero-taste mechanical edits across any model/engine, cross-engine-safe `models_by_tier` routing, and named Executor sub-modes (`--mode playtest`) with no artificial USD hard cap.
+   - Maintain strict single-writer exclusivity: never mutate the target workspace/tool from the Orchestrator while Builder owns execution.
 4. **Capture Neutral Evidence & 1-Turn Contact Sheet (Visual Tasks Only):**
    - Run `triad contact-sheet --inputs ... --out-dir ... --max-width 1280` (use `1024` for narrow micro-fixes; add `--pair <ref> <candidate>` on visual-parity tasks to generate a side-by-side `compare_pair.jpg`).
    - Inspect `contact_sheet.jpg` in **1 single read turn** rather than reading N individual images sequentially.

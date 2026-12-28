@@ -18,8 +18,8 @@ Built from real multi-day production runs (`5,535` logged turns across 3 CLI eng
 
 ```mermaid
 flowchart LR
-    O["Orchestrator\n(Antigravity, Claude Code, or Codex)\n• Scopes short sessions (<200k ctx)\n• Factual Context Index\n• 1-turn Contact Sheet\n• Zero-taste mechanical fixes"]
-    B["Builder CLI\n(--engine claude | codex | agy | omp)\n• Single-writer access\n• Strict MCP/tool isolation\n• Adaptive effort (low/med/high)"]
+    O["Orchestrator\n(Antigravity, Claude Code, Codex, or OMP)\n• Scopes short sessions (<200k ctx)\n• Factual Context Index & ~1p briefs\n• Read-only discovery & backups\n• 1-turn Contact Sheet & raw relay"]
+    B["Builder CLI\n(--engine claude | codex | agy | omp)\n• Strict single-writer (incl. mechanical=low)\n• Strict MCP/tool isolation\n• Bounded 1x sanity check before save"]
     R1["Reviewer Pass 1\n(--engine codex | claude | agy | omp)\n• Pure Visual / UX Diff\n• Read-only / 0 MCPs / 0 hooks"]
     R2["Reviewer Pass 2\n(--engine codex | claude | agy | omp)\n• Read-only Technical Audit\n• Transparent repo verifier\n• Delta or full scope"]
 

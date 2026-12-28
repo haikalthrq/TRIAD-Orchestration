@@ -83,6 +83,126 @@ class TestAdaptiveEffortClassifier(unittest.TestCase):
         b_med = orchestrator.classify_effort("Full-map milestone audit covering all 9 gates and SmoothGrid.", role="reviewer-binary")
         self.assertEqual(b_med.effort, "medium")
 
+    def test_mechanical_zero_taste_enforces_low_across_all_engines_and_models(self) -> None:
+        floor_profile = {
+            "builder": {
+                "effort_range": ["medium", "high"],
+                "effort_ranges": {
+                    "claude": ["medium", "high"],
+                    "codex": ["medium", "xhigh"],
+                    "agy": ["medium", "high"],
+                    "omp": ["medium", "high"],
+                },
+                "omp_thinking": "auto",
+            }
+        }
+        briefs = [
+            "Zero-taste mechanical cleanup: rename legacy helper files and remove unused imports.",
+            "Delete duplicate asset entries and bump constant timeout limit.",
+            "Reparent orphan nodes and fix typos in config keys.",
+            "Dead code removal and formatting only on src/utils.py.",
+        ]
+        for brief in briefs:
+            for eng in orchestrator.SUPPORTED_ENGINES:
+                dec = orchestrator.classify_effort(
+                    brief,
+                    role="builder",
+                    profile=floor_profile,
+                    engine=eng,
+                )
+                self.assertEqual(dec.effort, "low", f"Expected mandatory low for {eng} on {brief!r}, got {dec}")
+                self.assertTrue(dec.mechanical_low)
+                self.assertGreaterEqual(dec.signals["mechanical"], 1)
+
+        # Mixed mechanical + heavy engineering brief does not lock mechanical_low and raises mixed_warning
+        mixed_eng = orchestrator.classify_effort(
+            "Refactor auth middleware concurrency and rename legacy files, delete duplicates, bump constant.",
+            role="builder",
+            profile=self.generic_profile,
+            engine="claude",
+        )
+        self.assertEqual(mixed_eng.effort, "medium")
+        self.assertFalse(mixed_eng.mechanical_low)
+        self.assertTrue(mixed_eng.mixed_warning)
+
+        # Same mixed brief respects builder.effort_range (2-item medium..high maps base medium -> high)
+        mixed_floor = orchestrator.classify_effort(
+            "Refactor auth middleware concurrency and rename legacy files, delete duplicates, bump constant.",
+            role="builder",
+            profile=floor_profile,
+            engine="claude",
+        )
+        self.assertEqual(mixed_floor.effort, "high")
+        self.assertFalse(mixed_floor.mechanical_low)
+        self.assertTrue(mixed_floor.mixed_warning)
+
+        # Explicit escalation still works if low hits a verified blocker
+        esc = orchestrator.classify_effort(
+            "Rename legacy modules and remove unused exports.",
+            role="builder",
+            escalated_from="low",
+            profile=self.generic_profile,
+            engine="claude",
+        )
+        self.assertEqual(esc.effort, "medium")
+        self.assertFalse(esc.mechanical_low)
+
+        # Dry-run CLI verification across all 4 engines + arbitrary models overrides builder floor & omp auto thinking
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            prompt_p = tdp / "mech_brief.md"
+            prompt_p.write_text(
+                "# Mechanical Cleanup\nDelete duplicate entries, remove unused helpers, and bump version constant.\n",
+                encoding="utf-8",
+            )
+            prof_p = tdp / "floor.profile.json"
+            prof_p.write_text(json.dumps(floor_profile), encoding="utf-8")
+
+            cases = [
+                ("claude", "claude-opus-5-6"),
+                ("codex", "gpt-6.3-astra"),
+                ("agy", "gemini-4-neon-high"),
+                ("omp", "custom-provider/heavy-model"),
+            ]
+            for eng, mdl in cases:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "core/orchestrator.py"),
+                        "builder",
+                        "--engine",
+                        eng,
+                        "--model",
+                        mdl,
+                        "--profile",
+                        str(prof_p),
+                        "--prompt",
+                        str(prompt_p),
+                        "--workdir",
+                        str(tdp),
+                        "--out-dir",
+                        str(tdp / "out"),
+                        "--dry-run",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=True,
+                )
+                plan = json.loads(proc.stdout)
+                self.assertEqual(plan["effort"], "low", f"{eng}/{mdl} failed mandatory low: {plan}")
+                self.assertTrue(plan["mechanical_low"])
+                self.assertEqual(plan["model"], mdl)
+                cmd = plan["command"]
+                if eng in ("claude", "codex", "agy"):
+                    idx = cmd.index("--effort")
+                    self.assertEqual(cmd[idx + 1], "low")
+                else:
+                    idx = cmd.index("--thinking")
+                    self.assertEqual(cmd[idx + 1], "low")
+                    self.assertEqual(plan["omp_thinking"], "low")
+                    self.assertIn("--no-judge", cmd)
+
 
 class TestModelAgnosticCommandBuilders(unittest.TestCase):
     def test_claude_command_enforces_isolation_for_any_model(self) -> None:
