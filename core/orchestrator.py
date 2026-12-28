@@ -11,8 +11,10 @@ Zero external dependencies beyond Python 3.10+ standard library.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -21,7 +23,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from typing import Any
 
 try:
@@ -130,13 +134,65 @@ OMP_KNOWN_BUILTIN_TOOLS = frozenset(
 )
 OMP_BUILDER_DEFAULT_TOOLS = ("read", "edit", "write", "bash", "grep", "glob")
 OMP_REVIEWER_VISUAL_TOOLS = ("read", "grep", "glob")
-OMP_REVIEWER_BINARY_TOOLS = ("read", "grep", "glob", "bash")
+# OMP has no OS-level read-only filesystem sandbox (verified on omp v19.8.14: `omp bash` writes
+# directly to the workspace). Default binary review omits `bash`; shell access is opt-in only.
+OMP_REVIEWER_BINARY_TOOLS = ("read", "grep", "glob")
+OMP_REVIEWER_BINARY_BASH_TOOLS = ("read", "grep", "glob", "bash")
 
-# Codex Reviewer runs ~11x cheaper per token than flagship Builder after --ignore-user-config,
-# so adaptive Codex reviews default to high (targeted) <-> xhigh (full/milestone/P0) for sharper QA.
-DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES: dict[str, tuple[str, str]] = {
-    "codex": ("high", "xhigh"),
+REVIEWER_ISOLATION_GUARANTEES: dict[str, dict[str, str]] = {
+    "codex": {
+        "level": "os_sandbox",
+        "summary": "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check.",
+    },
+    "claude": {
+        "level": "cli_plan_mode_and_tool_denylist",
+        "summary": "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed + TRIAD post-run mutation check (Pass 2 Bash is CLI-gated, not OS-sandboxed).",
+    },
+    "agy": {
+        "level": "sandbox_and_deny_rules",
+        "summary": "--mode plan --sandbox + ephemeral deny settings (write_file/mcp/web; + command on Pass 1) + TRIAD post-run mutation check.",
+    },
+    "omp": {
+        "level": "cli_tool_allowlist_no_shell",
+        "summary": "--no-tools --tools read,grep,glob (zero write/edit/bash/MCP tools) + TRIAD post-run mutation check.",
+    },
+    "omp_with_bash": {
+        "level": "advisory_with_mutation_guard",
+        "summary": "OMP bash has NO OS-level read-only filesystem sandbox (verified on omp v19.8.14); run diff-guard on host or mount workspace read-only. TRIAD post-run mutation guard FAILS the run if any workspace file changes.",
+    },
 }
+
+
+def get_reviewer_isolation_info(engine: str, pass_kind: str, *, omp_allow_bash: bool = False) -> dict[str, Any]:
+    """Return honest isolation guarantee metadata and optional warning for a Reviewer configuration."""
+    key = "omp_with_bash" if (engine == "omp" and pass_kind == "binary" and omp_allow_bash) else engine
+    base = dict(REVIEWER_ISOLATION_GUARANTEES.get(key, {"level": "unknown", "summary": "Unknown engine isolation."}))
+    warning = (
+        "OMP technical Reviewer has --omp-allow-reviewer-bash enabled, but OMP has NO OS-level read-only "
+        "filesystem sandbox. Prefer host-side `triad diff-guard --run-verifier` with default read/grep/glob "
+        "tools, or mount the audited workspace read-only."
+        if key == "omp_with_bash"
+        else None
+    )
+    return {
+        "engine": engine,
+        "pass": pass_kind,
+        "level": base["level"],
+        "summary": base["summary"],
+        "os_readonly_sandbox": engine in ("codex", "agy"),
+        "post_run_mutation_guard": True,
+        "warning": warning,
+    }
+
+# Subscription-quota-safe default range for Codex Reviewer: `medium` handles routine/delta &
+# follow-up verification cleanly (~30k-65k tok), while `high` is reserved for full milestone /
+# P0 audits or explicit escalation. `xhigh` remains opt-in via `--effort xhigh` or profile override.
+DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES: dict[str, tuple[str, str]] = {
+    "codex": ("medium", "high"),
+}
+
+DEFAULT_REVIEWER_MAX_PASSES = 2
+DEFAULT_REVIEWER_MAX_LEDGER_TOKENS = 250_000
 
 
 def resolve_effort_range(
@@ -356,19 +412,334 @@ def load_profile(profile_path: str | pathlib.Path | None) -> dict[str, Any]:
 
 def _find_git_root(start: pathlib.Path) -> pathlib.Path | None:
     """Return the enclosing Git repository root for `start`, or None if outside Git."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return None
-    if proc.returncode == 0 and proc.stdout.strip():
-        return pathlib.Path(proc.stdout.strip()).resolve()
+    cur = pathlib.Path(start).resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for cand in (cur, *cur.parents):
+        if (cand / ".git").exists():
+            return cand
     return None
+
+
+def generate_run_id() -> str:
+    """Return a globally unique, filename-safe UTC run identifier."""
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{uuid.uuid4().hex[:8]}"
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Cross-platform check whether process `pid` is currently alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            # ERROR_ACCESS_DENIED (5) means the process exists but belongs to another privilege level.
+            return err == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class WorkspaceLockError(RuntimeError):
+    """Raised when another active TRIAD process holds the lock for the same workspace."""
+
+    def __init__(self, lock_path: pathlib.Path, holder: dict[str, Any]) -> None:
+        self.lock_path = lock_path
+        self.holder = holder
+        super().__init__(
+            f"Workspace is locked by active TRIAD process "
+            f"(pid={holder.get('pid')}, role={holder.get('role')}, run_id={holder.get('run_id')}) "
+            f"at {lock_path}"
+        )
+
+
+class WorkspaceLock:
+    """Atomic, repo-clean runtime lock enforcing single-writer & snapshot-safe review per workspace.
+
+    Lock files live outside the Git working tree (`$TRIAD_LOCK_DIR` or `<tempdir>/triad-locks`),
+    keyed by canonical Git root (or resolved workdir), so `git status` is never polluted.
+    Stale locks from dead PIDs are safely reclaimed on acquire.
+    """
+
+    def __init__(
+        self,
+        workdir: str | pathlib.Path,
+        *,
+        role: str,
+        engine: str,
+        run_id: str,
+        lock_dir: str | pathlib.Path | None = None,
+    ) -> None:
+        wd = pathlib.Path(workdir).expanduser().resolve()
+        git_root = _find_git_root(wd)
+        canonical = (git_root or wd).resolve()
+        key_str = str(canonical).lower() if os.name == "nt" else str(canonical)
+        digest = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:16]
+        base_dir = (
+            pathlib.Path(lock_dir).expanduser().resolve()
+            if lock_dir
+            else pathlib.Path(os.environ.get("TRIAD_LOCK_DIR") or (pathlib.Path(tempfile.gettempdir()) / "triad-locks")).resolve()
+        )
+        self.workdir = wd
+        self.canonical_root = canonical
+        self.lock_path = base_dir / f"ws-{digest}.lock"
+        self.role = role
+        self.engine = engine
+        self.run_id = run_id
+        self._acquired = False
+
+    def acquire(self) -> dict[str, Any]:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "role": self.role,
+            "engine": self.engine,
+            "run_id": self.run_id,
+            "workdir": str(self.workdir),
+            "canonical_root": str(self.canonical_root),
+            "acquired_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        for _attempt in range(2):
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            except FileExistsError:
+                holder = self._read_holder()
+                holder_pid = int(holder.get("pid") or 0)
+                if holder_pid > 0 and _pid_is_alive(holder_pid):
+                    raise WorkspaceLockError(self.lock_path, holder)
+                # Stale lock left by a terminated process — reclaim safely.
+                try:
+                    self.lock_path.unlink(missing_ok=True)
+                except OSError:
+                    raise WorkspaceLockError(self.lock_path, holder)
+                continue
+            try:
+                os.write(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            self._acquired = True
+            return payload
+        raise WorkspaceLockError(self.lock_path, self._read_holder())
+
+    def _read_holder(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.lock_path.read_text(encoding="utf-8", errors="ignore"))
+            return data if isinstance(data, dict) else {"raw": str(data)}
+        except (OSError, json.JSONDecodeError):
+            return {"pid": 0, "role": "unknown", "run_id": "unknown"}
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        try:
+            holder = self._read_holder()
+            if holder.get("run_id") == self.run_id and int(holder.get("pid") or 0) == os.getpid():
+                self.lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _is_under_any(path: pathlib.Path, roots: list[pathlib.Path]) -> bool:
+    try:
+        rp = path.resolve()
+    except OSError:
+        return False
+    for r in roots:
+        try:
+            rp.relative_to(r.resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def _run_git_bytes_safe(repo: pathlib.Path, *args: str) -> bytes | None:
+    """Best-effort read-only Git call via Popen (isolated from agent CLI subprocess.run calls)."""
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        out, _ = proc.communicate(timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return out if isinstance(out, bytes) else str(out).encode("utf-8", errors="replace")
+
+
+def capture_artifact_identity(
+    workdir: str | pathlib.Path,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Capture commit/artifact identity (Git HEAD/branch/dirty + watched file SHA-256) bound to a run."""
+    wd = pathlib.Path(workdir).expanduser().resolve()
+    git_root = _find_git_root(wd)
+    git_head: str | None = None
+    git_branch: str | None = None
+    git_dirty: bool | None = None
+
+    if git_root is not None:
+        raw_head = _run_git_bytes_safe(git_root, "rev-parse", "HEAD")
+        if raw_head is not None:
+            cand_head = raw_head.decode("utf-8", errors="ignore").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{40}", cand_head):
+                git_head = cand_head.lower()
+                raw_br = _run_git_bytes_safe(git_root, "rev-parse", "--abbrev-ref", "HEAD")
+                if raw_br is not None:
+                    br = raw_br.decode("utf-8", errors="ignore").strip()
+                    if br and "\n" not in br and len(br) <= 200:
+                        git_branch = br
+                raw_st = _run_git_bytes_safe(git_root, "status", "--porcelain=v1", "-z")
+                if raw_st is not None:
+                    git_dirty = bool(raw_st.strip(b"\x00 \r\n"))
+
+    guards = (profile or {}).get("guards", {})
+    watch_list: list[str] = []
+    for p in guards.get("watch_hashes", []) or []:
+        watch_list.append(str(p))
+    req_raw = guards.get("required_hashes")
+    if isinstance(req_raw, dict):
+        watch_list.extend(str(k) for k in req_raw.keys())
+    elif isinstance(req_raw, list):
+        watch_list.extend(str(x).split("=", 1)[0].strip() for x in req_raw)
+
+    watched_hashes: dict[str, dict[str, Any]] = {}
+    base_dir = git_root or wd
+    for rel in dict.fromkeys(watch_list):
+        if not rel:
+            continue
+        fp = (base_dir / rel).resolve()
+        if fp.exists() and fp.is_file():
+            watched_hashes[rel] = {"bytes": fp.stat().st_size, "sha256": _sha256_file(fp)}
+        else:
+            watched_hashes[rel] = {"missing": True}
+
+    return {
+        "workdir": str(wd),
+        "git_root": str(git_root) if git_root else None,
+        "git_head": git_head,
+        "git_branch": git_branch,
+        "git_dirty": git_dirty,
+        "watched_hashes": watched_hashes,
+    }
+
+
+def _capture_workspace_fingerprint(
+    workdir: str | pathlib.Path,
+    exclude_paths: list[pathlib.Path] | None = None,
+) -> dict[str, Any]:
+    """Capture lightweight pre/post workspace state to detect unauthorized mutations by a Reviewer."""
+    wd = pathlib.Path(workdir).expanduser().resolve()
+    excludes = [p.resolve() for p in (exclude_paths or []) if p is not None]
+    git_root = _find_git_root(wd)
+
+    if git_root is not None:
+        raw_head = _run_git_bytes_safe(git_root, "rev-parse", "HEAD")
+        head_str = raw_head.decode("utf-8", errors="ignore").strip() if raw_head else ""
+        if re.fullmatch(r"[0-9a-fA-F]{40}", head_str):
+            raw_st = _run_git_bytes_safe(git_root, "status", "--porcelain=v1", "-uall", "-z")
+            entries: dict[str, tuple[str, int | None, str | None]] = {}
+            if raw_st:
+                tokens = raw_st.split(b"\x00")
+                if tokens and tokens[-1] == b"":
+                    tokens.pop()
+                i = 0
+                while i < len(tokens):
+                    rec = tokens[i].decode("utf-8", errors="replace")
+                    i += 1
+                    if len(rec) < 4:
+                        continue
+                    xy = rec[:2]
+                    rel = rec[3:].replace("\\", "/")
+                    orig: str | None = None
+                    if ("R" in xy or "C" in xy) and i < len(tokens):
+                        orig = tokens[i].decode("utf-8", errors="replace").replace("\\", "/")
+                        i += 1
+                    for cand_rel in (rel, orig):
+                        if not cand_rel:
+                            continue
+                        fp = (git_root / cand_rel).resolve()
+                        if _is_under_any(fp, excludes):
+                            continue
+                        if fp.exists() and fp.is_file():
+                            entries[cand_rel] = (xy, fp.stat().st_size, _sha256_file(fp))
+                        else:
+                            entries[cand_rel] = (xy, None, None)
+            return {"mode": "git", "head": head_str.lower(), "entries": entries}
+
+    # Non-Git fallback (or mocked subprocess): shallow walk up to a safe cap
+    entries_fs: dict[str, tuple[int, int]] = {}
+    if wd.is_dir():
+        max_files = 5000
+        count = 0
+        for root_s, dirs, files in os.walk(wd):
+            root_p = pathlib.Path(root_s)
+            dirs[:] = [
+                d
+                for d in dirs
+                if d not in (".git", "__pycache__", "node_modules", ".venv", "venv")
+                and not _is_under_any(root_p / d, excludes)
+            ]
+            for fn in files:
+                fp = root_p / fn
+                if _is_under_any(fp, excludes):
+                    continue
+                try:
+                    st = fp.stat()
+                    rel = fp.resolve().relative_to(wd).as_posix()
+                    entries_fs[rel] = (st.st_size, st.st_mtime_ns)
+                except OSError:
+                    continue
+                count += 1
+                if count >= max_files:
+                    break
+            if count >= max_files:
+                break
+    return {"mode": "fs", "head": None, "entries": entries_fs}
+
+
+def _diff_workspace_fingerprints(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """Return sorted list of files mutated between `before` and `after` workspace snapshots."""
+    if before.get("mode") != after.get("mode"):
+        return []
+    mutated: set[str] = set()
+    if before.get("head") != after.get("head"):
+        mutated.add(f"HEAD:{before.get('head')}->{after.get('head')}")
+    b_ent = before.get("entries") or {}
+    a_ent = after.get("entries") or {}
+    for k in set(b_ent.keys()) | set(a_ent.keys()):
+        if b_ent.get(k) != a_ent.get(k):
+            mutated.add(k)
+    return sorted(mutated)
 
 
 def resolve_profile_path(
@@ -596,6 +967,12 @@ QUOTA_ERROR_PATTERNS = (
     re.compile(r"\b(?:rate[\s_-]?limit\s+(?:exceeded|reached|error)|too\s+many\s+requests|credit\s+balance\s+is\s+too\s+low)\b", re.IGNORECASE),
 )
 
+CONTENT_FILTER_ERROR_PATTERNS = (
+    re.compile(r"flagged\s+for\s+possible\s+cybersecurity\s+risk", re.IGNORECASE),
+    re.compile(r"\b(?:content[\s_-]?filter|policy[\s_-]?violation)\b", re.IGNORECASE),
+    re.compile(r"violates?\s+(?:our\s+)?(?:usage|safety|content)\s+polic", re.IGNORECASE),
+)
+
 RETRY_HINT_PATTERN = re.compile(
     r"(?:"
     r"try\s+again\s+(?:at|in|after)\s+[^\n\r.!?;\"\\}]+"
@@ -624,22 +1001,54 @@ def detect_quota_error(raw: bytes | str) -> dict[str, Any]:
     return {}
 
 
-def parse_codex_log(raw: bytes, out_md_path: pathlib.Path | None = None) -> dict[str, Any]:
+def detect_content_filter_error(raw: bytes | str) -> dict[str, Any]:
+    """Detect upstream safety/cybersecurity content-filter aborts so Orchestrators rephrase instead of blindly retrying."""
+    txt = decode_cli_log(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+    tail = txt[-12000:] if len(txt) > 12000 else txt
+    for pat in CONTENT_FILTER_ERROR_PATTERNS:
+        if pat.search(tail):
+            return {
+                "error_kind": "content_filter",
+                "retry_hint": "rephrase prompt to avoid raw exploit/ADS/attack syntax before retrying",
+            }
+    return {}
+
+
+def parse_codex_log(
+    raw: bytes,
+    out_md_path: pathlib.Path | None = None,
+    *,
+    run_failed: bool = False,
+) -> dict[str, Any]:
     txt = decode_cli_log(raw).replace("\r\n", "\n")
     toks = re.findall(r"tokens used\s+([\d,]+)", txt)
     tokens_int = int(toks[-1].replace(",", "")) if toks else None
     stop_hooks = len(re.findall(r"hook:\s+Stop", txt))
     mcp_calls = len(re.findall(r"(?:^|\n)mcp:\s+", txt))
 
-    if stop_hooks == 0 and out_md_path and out_md_path.exists() and out_md_path.stat().st_size > 0:
+    parts = re.split(r"(?:^|\n)codex\n", txt)
+    blocks: list[str] = []
+    for part in parts[1:]:
+        chunk = re.split(r"\n(?:tokens used|exec\n|hook: |thinking\n)", part, maxsplit=1)[0].strip()
+        if chunk:
+            blocks.append(chunk)
+
+    err_info = detect_quota_error(txt) or detect_content_filter_error(txt)
+    is_error = bool(run_failed or err_info)
+    has_live_codex_activity = (tokens_int is not None) or bool(blocks)
+
+    if is_error:
+        # Never reuse an existing/stale out_md file as a valid verdict when the run failed or hit quota/filter.
+        final_text = ""
+    elif (
+        stop_hooks == 0
+        and has_live_codex_activity
+        and out_md_path
+        and out_md_path.exists()
+        and out_md_path.stat().st_size > 0
+    ):
         final_text = out_md_path.read_text(encoding="utf-8", errors="ignore").strip()
     else:
-        parts = re.split(r"\ncodex\n", txt)
-        blocks: list[str] = []
-        for part in parts[1:]:
-            chunk = re.split(r"\n(?:tokens used|exec\n|hook: |thinking\n)", part, maxsplit=1)[0].strip()
-            if chunk:
-                blocks.append(chunk)
         final_text = max(blocks, key=len) if blocks else ""
 
     return {
@@ -647,6 +1056,8 @@ def parse_codex_log(raw: bytes, out_md_path: pathlib.Path | None = None) -> dict
         "stop_hooks": stop_hooks,
         "mcp_calls": mcp_calls,
         "final_text": final_text,
+        "is_error": is_error,
+        "error_info": err_info,
     }
 
 
@@ -1236,11 +1647,20 @@ def build_omp_reviewer_command(
     images: list[str] | None = None,
     max_images: int = 8,
     ephemeral: bool = True,
+    allow_bash: bool = False,
     omp_exe: str | None = None,
 ) -> list[str]:
-    """Build strictly read-only Oh-My-Pi (`omp`) CLI Reviewer command."""
+    """Build strictly read-only Oh-My-Pi (`omp`) CLI Reviewer command.
+
+    By default, BOTH visual and binary passes restrict OMP to `read,grep,glob` (zero shell access)
+    because OMP has no OS-level read-only filesystem sandbox. Pass `allow_bash=True` on binary
+    passes only as an explicit opt-in paired with TRIAD's post-run workspace mutation guard.
+    """
     validate_reviewer_images(pass_kind, images, max_images)
-    tools = OMP_REVIEWER_VISUAL_TOOLS if pass_kind == "visual" else OMP_REVIEWER_BINARY_TOOLS
+    if pass_kind == "visual":
+        tools = OMP_REVIEWER_VISUAL_TOOLS
+    else:
+        tools = OMP_REVIEWER_BINARY_BASH_TOOLS if allow_bash else OMP_REVIEWER_BINARY_TOOLS
     return build_omp_command(
         model=model,
         effort=effort,
@@ -1265,6 +1685,43 @@ def append_ledger(ledger_path: pathlib.Path, entry: dict[str, Any]) -> None:
     record = {"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(), **entry}
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def inspect_reviewer_ledger_budget(ledger_path: pathlib.Path | None, role_key: str) -> dict[str, int]:
+    """Count prior reviewer passes (same role) and cumulative reviewer tokens in a JSONL ledger.
+
+    A prior run counts toward `role_passes` if it completed (`rc == 0`) or actually spent tokens
+    (`tokens > 0`), so zero-token CLI startup errors do not consume a review slot while mid-run
+    quota/content-filter burns are honestly counted against the pass budget.
+    """
+    if not ledger_path or not ledger_path.exists():
+        return {"role_passes": 0, "reviewer_tokens": 0, "total_reviewer_runs": 0}
+    role_passes = 0
+    reviewer_tokens = 0
+    total_reviewer_runs = 0
+    for line in ledger_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        role = str(rec.get("role", ""))
+        if not role.startswith("reviewer"):
+            continue
+        tok = int(rec.get("tokens") or 0)
+        rc = rec.get("rc")
+        if rc == 0 or tok > 0:
+            total_reviewer_runs += 1
+            reviewer_tokens += max(0, tok)
+            if role == role_key:
+                role_passes += 1
+    return {
+        "role_passes": role_passes,
+        "reviewer_tokens": reviewer_tokens,
+        "total_reviewer_runs": total_reviewer_runs,
+    }
 
 
 def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
@@ -1362,10 +1819,19 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 break
 
     out_dir = pathlib.Path(args.out_dir)
+    run_id = str(getattr(args, "run_id", "") or "").strip() or generate_run_id()
+    run_artifacts_dir = out_dir / "runs" / f"{args.run_name}_{run_id}"
     stream_log = out_dir / f"{args.run_name}_stream.log"
     raw_log = out_dir / f"{args.run_name}_raw.log"
     out_md = out_dir / f"{args.run_name}_out.md"
     final_md = out_dir / f"{args.run_name}_final.md"
+    run_stream_log = run_artifacts_dir / f"{args.run_name}_stream.log"
+    run_raw_log = run_artifacts_dir / f"{args.run_name}_raw.log"
+    run_out_md = run_artifacts_dir / f"{args.run_name}_out.md"
+    run_final_md = run_artifacts_dir / f"{args.run_name}_final.md"
+    run_meta_json = run_artifacts_dir / "run_meta.json"
+    ws_lock = WorkspaceLock(args.workdir, role="builder", engine=engine, run_id=run_id)
+    use_lock = not bool(getattr(args, "no_lock", False))
 
     stdin_text = prompt_text
     plan_extra: dict[str, Any] = {}
@@ -1395,7 +1861,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             model=model,
             effort=effort,
             workdir=args.workdir,
-            out_md=str(out_md),
+            out_md=str(run_out_md),
             ignore_user_config=ignore_cfg,
             ephemeral=ephemeral,
         )
@@ -1469,6 +1935,10 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "role": "builder",
         "mode": active_mode,
         "engine": engine,
+        "run_id": run_id,
+        "run_artifacts_dir": str(run_artifacts_dir),
+        "lock_enabled": use_lock,
+        "lock_path": str(ws_lock.lock_path),
         "profile_source": prof_source,
         "model": model,
         "tier": args.tier,
@@ -1484,121 +1954,205 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        input=stdin_text.encode("utf-8"),
-        cwd=args.workdir,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    dur = round(time.monotonic() - t0, 1)
+    if use_lock:
+        try:
+            ws_lock.acquire()
+        except WorkspaceLockError as exc:
+            lock_summary = {
+                "role": "builder",
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "status": "blocked_lock",
+                "rc": 3,
+                "raw_rc": None,
+                "is_error": True,
+                "error_kind": "workspace_locked",
+                "lock_path": str(exc.lock_path),
+                "lock_holder": exc.holder,
+                "message": str(exc),
+            }
+            print(str(exc), file=sys.stderr)
+            if args.ledger:
+                append_ledger(pathlib.Path(args.ledger), lock_summary)
+            print(json.dumps(lock_summary, indent=2))
+            return 3
 
-    if engine == "claude":
-        stream_log.write_bytes(proc.stdout)
-        parsed = parse_claude_stream(proc.stdout)
-        res = parsed["result"]
-        if res.get("result"):
-            final_md.write_text(res["result"], encoding="utf-8")
-        summary = {
-            "role": "builder",
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "turns": res.get("turns"),
-            "tool_calls": parsed["tool_calls"],
-            "save_calls": parsed["save_calls"],
-            "cost_usd": res.get("cost_usd"),
-            "is_error": res.get("is_error"),
-            "slash_commands_loaded": parsed["init"].get("slash_commands"),
-            "skills_loaded": parsed["init"].get("skills"),
-            "final_md": str(final_md),
-        }
-    elif engine == "codex":
-        raw_log.write_bytes(proc.stdout)
-        parsed = parse_codex_log(proc.stdout, out_md)
-        final_md.write_text(parsed["final_text"], encoding="utf-8")
-        summary = {
-            "role": "builder",
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "tokens": parsed["tokens"],
-            "stop_hooks": parsed["stop_hooks"],
-            "mcp_calls": parsed["mcp_calls"],
-            "ephemeral": plan_extra["ephemeral"],
-            "is_error": proc.returncode != 0,
-            "final_md": str(final_md),
-        }
-    elif engine == "agy":
-        stream_log.write_bytes(proc.stdout)
-        parsed = parse_agy_stream(proc.stdout)
-        res = parsed["result"]
-        if res.get("result"):
-            final_md.write_text(res["result"], encoding="utf-8")
-        summary = {
-            "role": "builder",
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "turns": res.get("turns"),
-            "tool_calls": parsed["tool_calls"],
-            "save_calls": parsed["save_calls"],
-            "tokens": parsed["tokens"],
-            "usage": parsed["usage"],
-            "status": res.get("status"),
-            "is_error": res.get("is_error", proc.returncode != 0),
-            "final_md": str(final_md),
-        }
-    else:  # omp
-        stream_log.write_bytes(proc.stdout)
-        parsed = parse_omp_stream(proc.stdout)
-        res = parsed["result"]
-        if res.get("result"):
-            final_md.write_text(res["result"], encoding="utf-8")
-        summary = {
-            "role": "builder",
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "omp_thinking": plan_extra["omp_thinking"],
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "turns": res.get("turns"),
-            "tool_calls": parsed["tool_calls"],
-            "save_calls": parsed["save_calls"],
-            "tokens": parsed["tokens"],
-            "cost_usd": res.get("cost_usd"),
-            "usage": parsed["usage"],
-            "ephemeral": plan_extra["ephemeral"],
-            "stop_reason": res.get("stop_reason"),
-            "error": res.get("error"),
-            "is_error": res.get("is_error", False) or (proc.returncode != 0),
-            "final_md": str(final_md),
-        }
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_artifacts_dir.mkdir(parents=True, exist_ok=True)
+        # Remove any stale convenience outputs from prior runs with the same --run-name.
+        for stale_p in (final_md, out_md, run_out_md, run_final_md):
+            try:
+                stale_p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    if proc.returncode != 0 or summary.get("is_error"):
-        qinfo = detect_quota_error(proc.stdout)
-        if qinfo:
-            summary.update(qinfo)
-            summary["is_error"] = True
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            input=stdin_text.encode("utf-8"),
+            cwd=args.workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        dur = round(time.monotonic() - t0, 1)
+        raw_rc = int(proc.returncode)
+        final_text = ""
+
+        if engine == "claude":
+            stream_log.write_bytes(proc.stdout)
+            run_stream_log.write_bytes(proc.stdout)
+            parsed = parse_claude_stream(proc.stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
+            summary: dict[str, Any] = {
+                "role": "builder",
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "turns": res.get("turns"),
+                "tool_calls": parsed["tool_calls"],
+                "save_calls": parsed["save_calls"],
+                "cost_usd": res.get("cost_usd"),
+                "is_error": parsed_err or (raw_rc != 0),
+                "slash_commands_loaded": parsed["init"].get("slash_commands"),
+                "skills_loaded": parsed["init"].get("skills"),
+            }
+        elif engine == "codex":
+            raw_log.write_bytes(proc.stdout)
+            run_raw_log.write_bytes(proc.stdout)
+            parsed = parse_codex_log(proc.stdout, run_out_md, run_failed=(raw_rc != 0))
+            final_text = str(parsed.get("final_text") or "")
+            summary = {
+                "role": "builder",
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "tokens": parsed["tokens"],
+                "stop_hooks": parsed["stop_hooks"],
+                "mcp_calls": parsed["mcp_calls"],
+                "ephemeral": plan_extra["ephemeral"],
+                "is_error": (raw_rc != 0) or bool(parsed.get("is_error", False)),
+            }
+        elif engine == "agy":
+            stream_log.write_bytes(proc.stdout)
+            run_stream_log.write_bytes(proc.stdout)
+            parsed = parse_agy_stream(proc.stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
+            summary = {
+                "role": "builder",
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "turns": res.get("turns"),
+                "tool_calls": parsed["tool_calls"],
+                "save_calls": parsed["save_calls"],
+                "tokens": parsed["tokens"],
+                "usage": parsed["usage"],
+                "agy_status": res.get("status"),
+                "is_error": parsed_err or (raw_rc != 0),
+            }
+        else:  # omp
+            stream_log.write_bytes(proc.stdout)
+            run_stream_log.write_bytes(proc.stdout)
+            parsed = parse_omp_stream(proc.stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            parsed_err = bool(res.get("is_error", False)) or (
+                raw_rc == 0 and not final_text.strip() and int(res.get("turns") or 0) == 0
+            )
+            summary = {
+                "role": "builder",
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "omp_thinking": plan_extra["omp_thinking"],
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "turns": res.get("turns"),
+                "tool_calls": parsed["tool_calls"],
+                "save_calls": parsed["save_calls"],
+                "tokens": parsed["tokens"],
+                "cost_usd": res.get("cost_usd"),
+                "usage": parsed["usage"],
+                "ephemeral": plan_extra["ephemeral"],
+                "stop_reason": res.get("stop_reason"),
+                "error": res.get("error"),
+                "is_error": parsed_err or (raw_rc != 0),
+            }
+
+        if raw_rc != 0 or summary.get("is_error") or not final_text.strip():
+            err_info = detect_quota_error(proc.stdout) or detect_content_filter_error(proc.stdout)
+            if err_info:
+                summary.update(err_info)
+                summary["is_error"] = True
+
+        is_error = bool(summary.get("is_error", False))
+        effective_rc = (raw_rc if raw_rc != 0 else 1) if is_error else 0
+        error_kind = summary.get("error_kind")
+        if is_error:
+            if error_kind == "quota_exceeded":
+                status = "blocked_quota"
+            elif error_kind == "content_filter":
+                status = "blocked_content_filter"
+            else:
+                status = "failed"
+            # Never leave a stale final_md on failed runs.
+            final_md.unlink(missing_ok=True)
+            final_md_out: str | None = None
+            run_final_md_out: str | None = None
+        else:
+            status = "completed"
+            if final_text:
+                final_md.write_text(final_text, encoding="utf-8")
+                run_final_md.write_text(final_text, encoding="utf-8")
+                final_md_out = str(final_md)
+                run_final_md_out = str(run_final_md)
+            else:
+                final_md_out = str(final_md)
+                run_final_md_out = None
+
+        artifact_identity = capture_artifact_identity(args.workdir, effective_prof)
+        summary.update(
+            {
+                "rc": effective_rc,
+                "status": status,
+                "is_error": is_error,
+                "final_md": final_md_out,
+                "run_final_md": run_final_md_out,
+                "run_artifacts_dir": str(run_artifacts_dir),
+                "meta_json": str(run_meta_json),
+                "artifact_identity": artifact_identity,
+            }
+        )
+        run_meta_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    finally:
+        if use_lock:
+            ws_lock.release()
 
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
     print(json.dumps(summary, indent=2))
-    return proc.returncode
+    return effective_rc
 
 
 def _cmd_reviewer(args: argparse.Namespace) -> int:
@@ -1621,19 +2175,51 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     max_images = int(rcfg.get("max_images", 8))
 
     role_key = f"reviewer-{args.pass_kind}"
+    ledger_path = pathlib.Path(args.ledger) if args.ledger else None
+    ledger_stats = inspect_reviewer_ledger_budget(ledger_path, role_key)
+
+    max_passes_raw = getattr(args, "max_passes", None)
+    max_passes = int(rcfg.get("max_passes", DEFAULT_REVIEWER_MAX_PASSES)) if max_passes_raw is None else int(max_passes_raw)
+    max_tokens_raw = getattr(args, "max_reviewer_tokens", None)
+    max_ledger_tokens = (
+        int(rcfg.get("max_ledger_tokens", DEFAULT_REVIEWER_MAX_LEDGER_TOKENS))
+        if max_tokens_raw is None
+        else int(max_tokens_raw)
+    )
+    allow_extra_pass = bool(getattr(args, "allow_extra_pass", False))
+
+    req_scope = str(getattr(args, "scope", "auto") or "auto").strip().lower()
+    effective_scope = ("delta" if ledger_stats["role_passes"] >= 1 else "full") if req_scope == "auto" else req_scope
+
+    pass_cap_hit = bool(ledger_path and max_passes > 0 and ledger_stats["role_passes"] >= max_passes)
+    token_budget_hit = bool(ledger_path and max_ledger_tokens > 0 and ledger_stats["reviewer_tokens"] >= max_ledger_tokens)
+    budget_block_kind = ""
+    if not allow_extra_pass:
+        if pass_cap_hit:
+            budget_block_kind = "reviewer_pass_cap_exceeded"
+        elif token_budget_hit:
+            budget_block_kind = "reviewer_token_budget_exceeded"
+
     active_range = resolve_effort_range(role=role_key, profile=prof, engine=engine)
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
     elif args.tier == "auto":
-        dec = classify_effort(
-            prompt_text,
-            role=role_key,
-            escalated_from=args.escalated_from,
-            profile=prof,
-            engine=engine,
-        )
-        effort, reason = dec.effort, dec.reason
+        if effective_scope == "delta" and not args.escalated_from:
+            effort = active_range[0] if active_range else "low"
+            reason = (
+                f"delta follow-up verification (pass {ledger_stats['role_passes'] + 1}); "
+                f"clamped to range floor ({effort})"
+            )
+        else:
+            dec = classify_effort(
+                prompt_text,
+                role=role_key,
+                escalated_from=args.escalated_from,
+                profile=prof,
+                engine=engine,
+            )
+            effort, reason = dec.effort, dec.reason
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         effort = tier_map[args.tier]
@@ -1648,11 +2234,22 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     )
 
     out_dir = pathlib.Path(args.out_dir)
+    run_id = str(getattr(args, "run_id", "") or "").strip() or generate_run_id()
+    run_artifacts_dir = out_dir / "runs" / f"{args.run_name}_{run_id}"
     out_md = out_dir / f"{args.run_name}_out.md"
     raw_log = out_dir / f"{args.run_name}_raw.log"
     stream_log = out_dir / f"{args.run_name}_stream.log"
     full_md = out_dir / f"{args.run_name}_full.md"
-    agy_settings_file = out_dir / f"{args.run_name}_agy_readonly.settings.json"
+    run_out_md = run_artifacts_dir / f"{args.run_name}_out.md"
+    run_raw_log = run_artifacts_dir / f"{args.run_name}_raw.log"
+    run_stream_log = run_artifacts_dir / f"{args.run_name}_stream.log"
+    run_full_md = run_artifacts_dir / f"{args.run_name}_full.md"
+    run_meta_json = run_artifacts_dir / "run_meta.json"
+    agy_settings_file = run_artifacts_dir / f"{args.run_name}_agy_readonly.settings.json"
+    ws_lock = WorkspaceLock(args.workdir, role=role_key, engine=engine, run_id=run_id)
+    use_lock = not bool(getattr(args, "no_lock", False))
+    omp_allow_bash = bool(getattr(args, "omp_allow_reviewer_bash", False) or rcfg.get("omp_allow_bash", False))
+    isolation_info = get_reviewer_isolation_info(engine, args.pass_kind, omp_allow_bash=omp_allow_bash)
 
     readonly_settings: dict[str, Any] | None = None
     plan_extra: dict[str, Any] = {}
@@ -1661,7 +2258,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             model=model,
             effort=effort,
             workdir=args.workdir,
-            out_md=str(out_md),
+            out_md=str(run_out_md),
             pass_kind=args.pass_kind,
             images=args.images,
             max_images=max_images,
@@ -1719,10 +2316,17 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             images=args.images,
             max_images=max_images,
             ephemeral=ephemeral,
+            allow_bash=omp_allow_bash,
+        )
+        omp_rev_tools = (
+            OMP_REVIEWER_VISUAL_TOOLS
+            if args.pass_kind == "visual"
+            else (OMP_REVIEWER_BINARY_BASH_TOOLS if omp_allow_bash else OMP_REVIEWER_BINARY_TOOLS)
         )
         plan_extra = {
             "strict_tools": True,
-            "omp_tools": list(OMP_REVIEWER_VISUAL_TOOLS if args.pass_kind == "visual" else OMP_REVIEWER_BINARY_TOOLS),
+            "omp_tools": list(omp_rev_tools),
+            "omp_allow_bash": bool(args.pass_kind == "binary" and omp_allow_bash),
             "zero_user_mcp": True,
             "zero_stop_hooks": True,
             "ephemeral": ephemeral,
@@ -1733,176 +2337,362 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     plan = {
         "role": role_key,
         "engine": engine,
+        "run_id": run_id,
+        "run_artifacts_dir": str(run_artifacts_dir),
+        "lock_enabled": use_lock,
+        "lock_path": str(ws_lock.lock_path),
+        "isolation_guarantee": isolation_info,
         "profile_source": prof_source,
         "model": model,
         "pass": args.pass_kind,
+        "scope": effective_scope,
         "tier": args.tier,
         "effort": effort,
         "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
+        "budget_guard": {
+            "prior_role_passes": ledger_stats["role_passes"],
+            "max_passes": max_passes,
+            "prior_reviewer_tokens": ledger_stats["reviewer_tokens"],
+            "max_ledger_tokens": max_ledger_tokens,
+            "allow_extra_pass": allow_extra_pass,
+            "would_block": bool(budget_block_kind),
+            "block_kind": budget_block_kind or None,
+        },
         **plan_extra,
         "image_count": len(args.images or []),
         "command": cmd,
     }
+    if isolation_info.get("warning"):
+        print(f"WARNING: {isolation_info['warning']}", file=sys.stderr)
     if args.dry_run:
         print(json.dumps(plan, indent=2))
         return 0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if engine == "codex":
-        guard = (
-            "SYSTEM GUARD: Read-only audit (--ignore-user-config). "
-            "Do NOT call MCP tools, external memory vaults, or hooks; write your full structured audit directly."
+    if budget_block_kind:
+        block_msg = (
+            f"STOP: {budget_block_kind} for {role_key} "
+            f"(prior_passes={ledger_stats['role_passes']}/{max_passes}, "
+            f"prior_reviewer_tokens={ledger_stats['reviewer_tokens']}/{max_ledger_tokens}). "
+            "Surface remaining P1/P2 trade-offs to the user instead of looping; "
+            "pass --allow-extra-pass ONLY after explicit user approval."
         )
-        full_prompt = f"{guard}\n\n{prompt_text}"
-        stdin_text = full_prompt
-    elif engine == "claude":
-        guard = (
-            "SYSTEM GUARD: Read-only Reviewer audit (--safe-mode --permission-mode plan). "
-            "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly."
+        print(block_msg, file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "role": role_key,
+                    "engine": engine,
+                    "run_id": run_id,
+                    "run_name": args.run_name,
+                    "scope": effective_scope,
+                    "status": "blocked_budget",
+                    "rc": 2,
+                    "raw_rc": None,
+                    "is_error": True,
+                    "verdict_valid": False,
+                    "review_acceptance": "invalid_run",
+                    "error_kind": budget_block_kind,
+                    "prior_role_passes": ledger_stats["role_passes"],
+                    "max_passes": max_passes,
+                    "prior_reviewer_tokens": ledger_stats["reviewer_tokens"],
+                    "max_ledger_tokens": max_ledger_tokens,
+                    "ledger": str(ledger_path) if ledger_path else None,
+                    "message": block_msg,
+                },
+                indent=2,
+            )
         )
-        parts = [guard]
-        if args.pass_kind == "visual":
-            parts.append(format_image_read_appendix(args.images, "Read"))
-        parts.append(prompt_text)
-        stdin_text = "\n\n".join(parts)
-    elif engine == "agy":
-        agy_settings_file.write_text(json.dumps(readonly_settings, indent=2) + "\n", encoding="utf-8")
-        guard = (
-            "SYSTEM GUARD: Read-only Reviewer audit (--mode plan with deny write/mcp/web settings). "
-            "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly."
-        )
-        parts = [guard]
-        if args.pass_kind == "visual":
-            parts.append(format_image_read_appendix(args.images, "read_file", wsl_translate=bool(agy_wsl)))
-        parts.append(prompt_text)
-        full_prompt = "\n\n".join(parts)
-        stdin_text = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
-    else:  # omp
-        guard = (
-            "SYSTEM GUARD: Read-only Reviewer audit (--no-tools allow-list, --no-extensions, --no-skills). "
-            "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly."
-        )
-        parts = [guard]
-        if args.pass_kind == "visual":
-            parts.append(format_image_read_appendix(args.images, "read"))
-        parts.append(prompt_text)
-        stdin_text = "\n\n".join(parts)
+        return 2
 
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        input=stdin_text.encode("utf-8"),
-        cwd=args.workdir,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    dur = round(time.monotonic() - t0, 1)
+    if use_lock:
+        try:
+            ws_lock.acquire()
+        except WorkspaceLockError as exc:
+            lock_summary = {
+                "role": role_key,
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "scope": effective_scope,
+                "status": "blocked_lock",
+                "rc": 3,
+                "raw_rc": None,
+                "is_error": True,
+                "verdict_valid": False,
+                "review_acceptance": "invalid_run",
+                "error_kind": "workspace_locked",
+                "lock_path": str(exc.lock_path),
+                "lock_holder": exc.holder,
+                "message": str(exc),
+            }
+            print(str(exc), file=sys.stderr)
+            if args.ledger:
+                append_ledger(pathlib.Path(args.ledger), lock_summary)
+            print(json.dumps(lock_summary, indent=2))
+            return 3
 
-    if engine == "codex":
-        raw_log.write_bytes(proc.stdout)
-        parsed = parse_codex_log(proc.stdout, out_md)
-        full_md.write_text(parsed["final_text"], encoding="utf-8")
-        summary = {
-            "role": role_key,
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "tokens": parsed["tokens"],
-            "stop_hooks": parsed["stop_hooks"],
-            "mcp_calls": parsed["mcp_calls"],
-            "ephemeral": ephemeral,
-            "full_len": len(parsed["final_text"]),
-            "full_md": str(full_md),
-        }
-    elif engine == "claude":
-        stream_log.write_bytes(proc.stdout)
-        parsed = parse_claude_stream(proc.stdout)
-        res = parsed["result"]
-        final_text = str(res.get("result") or "")
-        full_md.write_text(final_text, encoding="utf-8")
-        summary = {
-            "role": role_key,
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "turns": res.get("turns"),
-            "tool_calls": parsed["tool_calls"],
-            "cost_usd": res.get("cost_usd"),
-            "is_error": res.get("is_error"),
-            "ephemeral": ephemeral,
-            "slash_commands_loaded": parsed["init"].get("slash_commands"),
-            "skills_loaded": parsed["init"].get("skills"),
-            "full_len": len(final_text),
-            "full_md": str(full_md),
-        }
-    elif engine == "agy":
-        stream_log.write_bytes(proc.stdout)
-        parsed = parse_agy_stream(proc.stdout)
-        res = parsed["result"]
-        final_text = str(res.get("result") or "")
-        full_md.write_text(final_text, encoding="utf-8")
-        summary = {
-            "role": role_key,
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "turns": res.get("turns"),
-            "tool_calls": parsed["tool_calls"],
-            "tokens": parsed["tokens"],
-            "usage": parsed["usage"],
-            "status": res.get("status"),
-            "is_error": res.get("is_error", proc.returncode != 0),
-            "full_len": len(final_text),
-            "full_md": str(full_md),
-        }
-    else:  # omp
-        stream_log.write_bytes(proc.stdout)
-        parsed = parse_omp_stream(proc.stdout)
-        res = parsed["result"]
-        final_text = str(res.get("result") or "")
-        full_md.write_text(final_text, encoding="utf-8")
-        summary = {
-            "role": role_key,
-            "engine": engine,
-            "run_name": args.run_name,
-            "model": model,
-            "effort": effort,
-            "rc": proc.returncode,
-            "duration_sec": dur,
-            "turns": res.get("turns"),
-            "tool_calls": parsed["tool_calls"],
-            "tokens": parsed["tokens"],
-            "cost_usd": res.get("cost_usd"),
-            "usage": parsed["usage"],
-            "ephemeral": ephemeral,
-            "stop_reason": res.get("stop_reason"),
-            "error": res.get("error"),
-            "is_error": res.get("is_error", False) or (proc.returncode != 0),
-            "full_len": len(final_text),
-            "full_md": str(full_md),
-        }
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_artifacts_dir.mkdir(parents=True, exist_ok=True)
+        # Clear any stale review outputs from prior attempts with the same --run-name.
+        for stale_p in (full_md, out_md, run_out_md, run_full_md):
+            try:
+                stale_p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    if proc.returncode != 0 or summary.get("is_error"):
-        qinfo = detect_quota_error(proc.stdout)
-        if qinfo:
-            summary.update(qinfo)
+        artifact_identity = capture_artifact_identity(args.workdir, prof)
+        exclude_mutation_paths = [out_dir, run_artifacts_dir]
+        if ledger_path is not None:
+            exclude_mutation_paths.append(ledger_path)
+        ws_before = _capture_workspace_fingerprint(args.workdir, exclude_mutation_paths)
+
+        if effective_scope == "delta":
+            scope_guard = (
+                f"DELTA VERIFICATION MODE (Pass {ledger_stats['role_passes'] + 1}): "
+                "Verify ONLY the listed prior findings and current git diff / changed files. "
+                "Do NOT re-audit untouched modules or expand scope into unrelated edge cases. "
+                "Keep shell commands tightly bounded (target <= 12 commands) and conclude once every checklist item is verified."
+            )
+        else:
+            scope_guard = (
+                "Keep shell commands focused and non-redundant (target <= 20 commands); "
+                "run the repo verifier once rather than re-reading unchanged files."
+            )
+
+        if engine == "codex":
+            guard = (
+                "SYSTEM GUARD: Read-only audit (--ignore-user-config). "
+                "Do NOT call MCP tools, external memory vaults, or hooks; write your full structured audit directly. "
+                f"{scope_guard}"
+            )
+            full_prompt = f"{guard}\n\n{prompt_text}"
+            stdin_text = full_prompt
+        elif engine == "claude":
+            guard = (
+                "SYSTEM GUARD: Read-only Reviewer audit (--safe-mode --permission-mode plan). "
+                "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly. "
+                f"{scope_guard}"
+            )
+            parts = [guard]
+            if args.pass_kind == "visual":
+                parts.append(format_image_read_appendix(args.images, "Read"))
+            parts.append(prompt_text)
+            stdin_text = "\n\n".join(parts)
+        elif engine == "agy":
+            agy_settings_file.write_text(json.dumps(readonly_settings, indent=2) + "\n", encoding="utf-8")
+            guard = (
+                "SYSTEM GUARD: Read-only Reviewer audit (--mode plan with deny write/mcp/web settings). "
+                "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly. "
+                f"{scope_guard}"
+            )
+            parts = [guard]
+            if args.pass_kind == "visual":
+                parts.append(format_image_read_appendix(args.images, "read_file", wsl_translate=bool(agy_wsl)))
+            parts.append(prompt_text)
+            full_prompt = "\n\n".join(parts)
+            stdin_text = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+        else:  # omp
+            guard = (
+                "SYSTEM GUARD: Read-only Reviewer audit (--no-tools allow-list, --no-extensions, --no-skills). "
+                "Do NOT edit files, call MCP tools, or touch memory vaults; write your full structured audit directly. "
+                f"{scope_guard}"
+            )
+            parts = [guard]
+            if args.pass_kind == "visual":
+                parts.append(format_image_read_appendix(args.images, "read"))
+            parts.append(prompt_text)
+            stdin_text = "\n\n".join(parts)
+
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            input=stdin_text.encode("utf-8"),
+            cwd=args.workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        dur = round(time.monotonic() - t0, 1)
+        raw_rc = int(proc.returncode)
+        ws_after = _capture_workspace_fingerprint(args.workdir, exclude_mutation_paths)
+        reviewer_mutated_files = _diff_workspace_fingerprints(ws_before, ws_after)
+
+        final_text = ""
+        if engine == "codex":
+            raw_log.write_bytes(proc.stdout)
+            run_raw_log.write_bytes(proc.stdout)
+            parsed = parse_codex_log(proc.stdout, run_out_md, run_failed=(raw_rc != 0))
+            final_text = str(parsed.get("final_text") or "")
+            summary = {
+                "role": role_key,
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "tokens": parsed["tokens"],
+                "stop_hooks": parsed["stop_hooks"],
+                "mcp_calls": parsed["mcp_calls"],
+                "ephemeral": ephemeral,
+                "is_error": (raw_rc != 0) or bool(parsed.get("is_error", False)),
+            }
+        elif engine == "claude":
+            stream_log.write_bytes(proc.stdout)
+            run_stream_log.write_bytes(proc.stdout)
+            parsed = parse_claude_stream(proc.stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
+            summary = {
+                "role": role_key,
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "turns": res.get("turns"),
+                "tool_calls": parsed["tool_calls"],
+                "cost_usd": res.get("cost_usd"),
+                "is_error": parsed_err or (raw_rc != 0),
+                "ephemeral": ephemeral,
+                "slash_commands_loaded": parsed["init"].get("slash_commands"),
+                "skills_loaded": parsed["init"].get("skills"),
+            }
+        elif engine == "agy":
+            stream_log.write_bytes(proc.stdout)
+            run_stream_log.write_bytes(proc.stdout)
+            parsed = parse_agy_stream(proc.stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
+            summary = {
+                "role": role_key,
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "turns": res.get("turns"),
+                "tool_calls": parsed["tool_calls"],
+                "tokens": parsed["tokens"],
+                "usage": parsed["usage"],
+                "agy_status": res.get("status"),
+                "is_error": parsed_err or (raw_rc != 0),
+            }
+        else:  # omp
+            stream_log.write_bytes(proc.stdout)
+            run_stream_log.write_bytes(proc.stdout)
+            parsed = parse_omp_stream(proc.stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            parsed_err = bool(res.get("is_error", False)) or (
+                raw_rc == 0 and not final_text.strip() and int(res.get("turns") or 0) == 0
+            )
+            summary = {
+                "role": role_key,
+                "engine": engine,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "model": model,
+                "effort": effort,
+                "raw_rc": raw_rc,
+                "duration_sec": dur,
+                "turns": res.get("turns"),
+                "tool_calls": parsed["tool_calls"],
+                "tokens": parsed["tokens"],
+                "cost_usd": res.get("cost_usd"),
+                "usage": parsed["usage"],
+                "ephemeral": ephemeral,
+                "stop_reason": res.get("stop_reason"),
+                "error": res.get("error"),
+                "is_error": parsed_err or (raw_rc != 0),
+            }
+
+        summary["scope"] = effective_scope
+        if raw_rc != 0 or summary.get("is_error") or not final_text.strip():
+            err_info = detect_quota_error(proc.stdout) or detect_content_filter_error(proc.stdout)
+            if err_info:
+                summary.update(err_info)
+                summary["is_error"] = True
+
+        if not final_text.strip() and not summary.get("is_error"):
             summary["is_error"] = True
+            summary.setdefault("error_kind", "empty_reviewer_output")
+        elif not final_text.strip() and not summary.get("error_kind"):
+            summary["error_kind"] = "empty_reviewer_output"
+
+        if reviewer_mutated_files:
+            summary["reviewer_mutated_workspace"] = True
+            summary["reviewer_mutated_files"] = reviewer_mutated_files
+            summary["is_error"] = True
+            summary["error_kind"] = "reviewer_workspace_mutation"
+        else:
+            summary["reviewer_mutated_workspace"] = False
+
+        is_error = bool(summary.get("is_error", False))
+        effective_rc = (raw_rc if raw_rc != 0 else 1) if is_error else 0
+        error_kind = summary.get("error_kind")
+        if is_error:
+            if error_kind == "quota_exceeded":
+                status = "blocked_quota"
+            elif error_kind == "content_filter":
+                status = "blocked_content_filter"
+            else:
+                status = "failed"
+            # Never emit or preserve a stale verdict file when the review run failed.
+            full_md.unlink(missing_ok=True)
+            run_full_md.unlink(missing_ok=True)
+            full_len = 0
+            full_md_out: str | None = None
+            run_full_md_out: str | None = None
+            verdict_sha256: str | None = None
+            verdict_valid = False
+            review_acceptance = "invalid_run"
+        else:
+            status = "completed"
+            full_md.write_text(final_text, encoding="utf-8")
+            run_full_md.write_text(final_text, encoding="utf-8")
+            full_len = len(final_text)
+            full_md_out = str(full_md)
+            run_full_md_out = str(run_full_md)
+            verdict_sha256 = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+            verdict_valid = True
+            review_acceptance = "inspect_verdict"
+
+        summary.update(
+            {
+                "rc": effective_rc,
+                "status": status,
+                "is_error": is_error,
+                "verdict_valid": verdict_valid,
+                "review_acceptance": review_acceptance,
+                "full_len": full_len,
+                "full_md": full_md_out,
+                "run_full_md": run_full_md_out,
+                "verdict_sha256": verdict_sha256,
+                "run_artifacts_dir": str(run_artifacts_dir),
+                "meta_json": str(run_meta_json),
+                "artifact_identity": artifact_identity,
+                "isolation_guarantee": isolation_info,
+            }
+        )
+        run_meta_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    finally:
+        if use_lock:
+            ws_lock.release()
 
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
     print(json.dumps(summary, indent=2))
-    return proc.returncode
+    return effective_rc
 
 
 def _cmd_classify(args: argparse.Namespace) -> int:
@@ -2032,6 +2822,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     pb.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
     pb.add_argument("--run-name", default="builder")
+    pb.add_argument("--run-id", default="", help="Optional unique run identifier (auto-generated UTC+hex if omitted)")
+    pb.add_argument("--no-lock", action="store_true", help="Disable runtime workspace lock (not recommended; single-writer lock is enabled by default)")
     pb.add_argument("--ledger", default=None)
     pb.add_argument("--dry-run", action="store_true")
     pb.set_defaults(func=_cmd_builder)
@@ -2048,8 +2840,38 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"], default="")
     pr.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
     pr.add_argument("--images", nargs="*", default=[])
+    pr.add_argument(
+        "--scope",
+        choices=["auto", "full", "delta"],
+        default="auto",
+        help="Review scope: 'auto' uses 'full' on pass 1 and switches follow-up passes in the same ledger to 'delta' (clamped to range floor with tight diff-only guard)",
+    )
+    pr.add_argument(
+        "--max-passes",
+        type=int,
+        default=None,
+        help="Hard cap on reviewer passes per role in the same --ledger (default: profile reviewer.max_passes or 2; 0 disables)",
+    )
+    pr.add_argument(
+        "--max-reviewer-tokens",
+        type=int,
+        default=None,
+        help="Hard cap on cumulative reviewer tokens in the same --ledger before requiring --allow-extra-pass (default: profile reviewer.max_ledger_tokens or 250000; 0 disables)",
+    )
+    pr.add_argument(
+        "--allow-extra-pass",
+        action="store_true",
+        help="Explicit user-approved override to bypass --max-passes or --max-reviewer-tokens",
+    )
     pr.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode (useful for local session-based usage trackers)")
+    pr.add_argument(
+        "--omp-allow-reviewer-bash",
+        action="store_true",
+        help="Opt-in to include `bash` in OMP binary Reviewer tools (NOT OS-sandboxed; TRIAD enforces a post-run mutation guard)",
+    )
     pr.add_argument("--run-name", default="reviewer")
+    pr.add_argument("--run-id", default="", help="Optional unique run identifier (auto-generated UTC+hex if omitted)")
+    pr.add_argument("--no-lock", action="store_true", help="Disable runtime workspace lock (enabled by default to prevent reading mid-write artifacts)")
     pr.add_argument("--ledger", default=None)
     pr.add_argument("--dry-run", action="store_true")
     pr.set_defaults(func=_cmd_reviewer)
@@ -2057,7 +2879,7 @@ def main(argv: list[str] | None = None) -> int:
     pc = sub.add_parser("classify", help="Deterministically classify a brief's adaptive effort tier")
     pc.add_argument("--prompt", required=True)
     pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary"], default="builder")
-    pc.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="Optional engine to apply engine-specific effort range (e.g. codex -> high..xhigh)")
+    pc.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="Optional engine to apply engine-specific effort range (e.g. codex -> medium..high)")
     pc.add_argument("--escalated-from", choices=["", "low", "medium", "high"], default="")
     pc.add_argument("--workdir", default=".")
     pc.add_argument("--profile", default=None, help="Path to profile.json, 'auto', or omit to use <workdir>/.triad/profile.json")

@@ -87,7 +87,9 @@ def default_global_profile_dict() -> dict[str, Any]:
         "reviewer": {
             "engine": "codex",
             "default_model": "gpt-6.3-astra",
-            "effort_ranges": {"codex": ["high", "xhigh"]},
+            "effort_ranges": {"codex": ["medium", "high"]},
+            "max_passes": 2,
+            "max_ledger_tokens": 250000,
             "max_images": 6,
         },
         "effort_signals": {
