@@ -37,6 +37,7 @@ adapters/<adapter-name>/
   "builder": {
     "engine": "claude",
     "default_model": "claude-opus-5-6",
+    "guidance_mode": "autonomous",
     "models": {
       "claude": "claude-opus-5-6",
       "codex": "gpt-6.3-astra",
@@ -96,7 +97,7 @@ adapters/<adapter-name>/
 
 > **Tip on `effort_signals`:** `core/orchestrator.py` automatically strips URLs, file paths, and dotted hierarchy paths before matching signals so directory names never cause false `medium`/`high` triggers. Prefer specific domain regexes (`\bword\b`).
 
-> **Tip on role-swapping (`--engine claude | codex | agy | omp`):** When overriding `--engine` without `--model`, `core/orchestrator.py` checks `models_by_tier[engine][effort]` (or legacy alias `effort_models`), then `models[engine]`, and falls back to `DEFAULT_ENGINE_MODELS[engine]` so a model slug from one engine never leaks into another. Using `--engine agy` requires the Antigravity CLI (`agy`) on `PATH`, in `~/.gemini/bin/agy(.exe)` / `~/.local/bin/agy(.exe)`, or inside WSL via `agy_wsl_distro` / `TRIAD_AGY_WSL_DISTRO`; `--engine omp` requires Oh-My-Pi (`omp`) on `PATH` (or `TRIAD_OMP_EXE`), and sets strict `--no-tools --tools ...` allow-lists automatically. Pass `--no-ephemeral` when you want local session-based telemetry tools to persist Codex, Claude, or OMP session records.
+> **Tip on role-swapping, `max` effort, and `directed` guidance mode:** When overriding `--engine` without `--model`, `core/orchestrator.py` checks `models_by_tier[engine][effort]` (or legacy alias `effort_models`), then `models[engine]`, and falls back to `DEFAULT_ENGINE_MODELS[engine]` so a model slug from one engine never leaks into another. Both `builder` and `reviewer` support `effort_range` / `effort_ranges[engine]` across `low | medium | high | xhigh | max` (for example, `["high", "max"]` adaptively maps `low → high`, `medium → xhigh`, `high → max`). For lower-autonomy Builder models that loop when given open-ended briefs, set `"guidance_mode": "directed"` (plus optional `"directed_max_sanity_checks"`, `"directed_max_retries"`, and `"timeout_sec"`) to prepend TRIAD's anti-loop execution guard and tighten the default timeout to `900s`. Using `--engine agy` requires the Antigravity CLI (`agy`) on `PATH`, in `~/.gemini/bin/agy(.exe)` / `~/.local/bin/agy(.exe)`, or inside WSL via `agy_wsl_distro` / `TRIAD_AGY_WSL_DISTRO`; `--engine omp` requires Oh-My-Pi (`omp`) on `PATH` (or `TRIAD_OMP_EXE`), and sets strict `--no-tools --tools ...` allow-lists automatically. Pass `--no-ephemeral` when you want local session-based telemetry tools to persist Codex, Claude, or OMP session records.
 
 ---
 

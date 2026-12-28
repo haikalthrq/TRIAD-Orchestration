@@ -39,8 +39,9 @@ function Invoke-TriadBuilder {
         [string]$Mode = '',
         [string]$Model = '',
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
-        [ValidateSet('','low','medium','high','xhigh')][string]$Effort = '',
-        [ValidateSet('','low','medium','high')][string]$EscalatedFrom = '',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Effort = '',
+        [ValidateSet('','low','medium','high','xhigh')][string]$EscalatedFrom = '',
+        [ValidateSet('','autonomous','directed')][string]$GuidanceMode = '',
         [string]$McpConfig = '',
         [string]$SettingSources = '',
         [switch]$DisableUserHooks,
@@ -56,6 +57,7 @@ function Invoke-TriadBuilder {
     if ($Model)            { $pyArgs += @('--model', $Model) }
     if ($Effort)           { $pyArgs += @('--effort', $Effort) }
     if ($EscalatedFrom)    { $pyArgs += @('--escalated-from', $EscalatedFrom) }
+    if ($GuidanceMode)     { $pyArgs += @('--guidance-mode', $GuidanceMode) }
     if ($McpConfig)        { $pyArgs += @('--mcp-config', $McpConfig) }
     if ($SettingSources)   { $pyArgs += @('--setting-sources', $SettingSources) }
     if ($DisableUserHooks) { $pyArgs += '--disable-user-hooks' }
@@ -76,8 +78,8 @@ function Invoke-TriadReviewer {
         [ValidateSet('','claude','codex','agy','omp')][string]$Engine = '',
         [string]$Model = '',
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
-        [ValidateSet('','low','medium','high','xhigh')][string]$Effort = '',
-        [ValidateSet('','low','medium','high')][string]$EscalatedFrom = '',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Effort = '',
+        [ValidateSet('','low','medium','high','xhigh')][string]$EscalatedFrom = '',
         [string[]]$Images = @(),
         [string]$RunName = 'reviewer',
         [string]$Ledger = '',
