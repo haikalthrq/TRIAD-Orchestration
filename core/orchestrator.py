@@ -2,8 +2,8 @@
 """TRIAD-Orchestration — Model-agnostic, engine-swappable, usage-optimized Tri-Agent CLI engine.
 
 Roles (any host agent can act as Orchestrator; Builder & Reviewer support --engine claude|codex|agy|omp):
-  - Orchestrator : coordinates, isolates briefs, captures neutral evidence, runs zero-taste mechanical tasks
-  - Builder CLI  : autonomous execution (Claude Code, Codex, Antigravity CLI, or Oh-My-Pi CLI) with strict isolation & adaptive effort
+  - Orchestrator : coordinates, creates backups, builds read-only Factual Context Indexes, scopes lean briefs, captures neutral evidence (strictly non-mutating on deliverables)
+  - Builder CLI  : autonomous single-writer execution (Claude Code, Codex, Antigravity CLI, or Oh-My-Pi CLI) with strict isolation, adaptive effort, mandatory low effort on mechanical edits, and bounded 1x sanity check
   - Reviewer CLI : isolated adversarial QA (Codex, Claude Code, Antigravity CLI, or Oh-My-Pi CLI) with read-only & 2-pass enforcement
 
 Zero external dependencies beyond Python 3.10+ standard library.
@@ -75,6 +75,26 @@ DEFAULT_LOW_PATTERNS = [
     r"\bmarking\b",
     r"\bcurb\b",
     r"\blabel\b",
+]
+
+DEFAULT_MECHANICAL_PATTERNS = [
+    r"\bzero[- ]taste\b",
+    r"\bmechanical(?:\s+(?:edit|fix|task|cleanup|change|housekeeping))?\b",
+    r"\brename\b",
+    r"\bdelete duplicates?\b",
+    r"\bremove duplicates?\b",
+    r"\bremove unused\b",
+    r"\bdelete unused\b",
+    r"\bdelete orphan(?:ed)?\b",
+    r"\bremove orphan(?:ed)?\b",
+    r"\bmove files?\b",
+    r"\breparent\b",
+    r"\bbump (?:version|constant|port|timeout|limit|offset)\b",
+    r"\bsingle[- ](?:value|constant|numeric|offset)\b",
+    r"\bfix typos?\b",
+    r"\bformat(?:ting)? only\b",
+    r"\bcleanup unused\b",
+    r"\bdead code removal\b",
 ]
 
 SUPPORTED_ENGINES = ("claude", "codex", "agy", "omp")
@@ -309,6 +329,7 @@ class EffortDecision:
     reason: str
     mixed_warning: bool
     signals: dict[str, int]
+    mechanical_low: bool = False
 
 
 def strip_paths_and_code_tokens(text: str) -> str:
@@ -437,16 +458,19 @@ def classify_effort(
     high_patterns = DEFAULT_HIGH_PATTERNS + list(signals_cfg.get("high", []))
     med_patterns = DEFAULT_MEDIUM_PATTERNS + list(signals_cfg.get("medium", []))
     low_patterns = DEFAULT_LOW_PATTERNS + list(signals_cfg.get("low", []))
+    mech_patterns = DEFAULT_MECHANICAL_PATTERNS + list(signals_cfg.get("mechanical", []))
 
     sanitized = strip_paths_and_code_tokens(prompt_text).lower()
 
     high_hits = [pat for pat in high_patterns if re.search(pat, sanitized)]
     med_hits = [pat for pat in med_patterns if re.search(pat, sanitized)]
     low_hits = [pat for pat in low_patterns if re.search(pat, sanitized)]
+    mech_hits = [pat for pat in mech_patterns if re.search(pat, sanitized)]
 
     effort = "low"
     reason = "lightweight default workload"
     mixed_warning = False
+    mechanical_low = False
 
     if role == "reviewer-visual":
         if high_hits or re.search(r"\bdisputed p0\b|\bfull masterplan\b", sanitized):
@@ -475,23 +499,39 @@ def classify_effort(
         elif med_hits:
             effort = "medium"
             reason = f"engineering/3D/system signals ({', '.join(med_hits[:4])})"
-            if len(low_hits) >= 3:
+            if len(low_hits) + len(mech_hits) >= 3:
                 mixed_warning = True
+        elif mech_hits:
+            effort = "low"
+            reason = f"mandatory low effort for mechanical/zero-taste edit ({', '.join(mech_hits[:4])})"
+            if not escalated_from:
+                mechanical_low = True
         else:
             effort = "low"
             if low_hits:
                 reason = f"visual/cosmetic/micro-fix signals ({', '.join(low_hits[:4])})"
 
     effort_range = resolve_effort_range(role=role, profile=prof, engine=engine)
-    final_effort, range_note = _apply_effort_range(effort, escalated_from, effort_range)
-    if range_note:
-        reason = f"{range_note} ({reason})"
+    if mechanical_low:
+        final_effort = "low"
+        if effort_range and effort_range[0] != "low":
+            reason = f"{reason} [enforced low across any model/engine; overrides {effort_range[0]}..{effort_range[1]} floor]"
+    else:
+        final_effort, range_note = _apply_effort_range(effort, escalated_from, effort_range)
+        if range_note:
+            reason = f"{range_note} ({reason})"
 
     return EffortDecision(
         effort=final_effort,
         reason=reason,
         mixed_warning=mixed_warning,
-        signals={"high": len(high_hits), "medium": len(med_hits), "low": len(low_hits)},
+        signals={
+            "high": len(high_hits),
+            "medium": len(med_hits),
+            "low": len(low_hits),
+            "mechanical": len(mech_hits),
+        },
+        mechanical_low=mechanical_low,
     )
 
 
@@ -1270,6 +1310,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     if engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported builder engine: {engine} (expected one of {SUPPORTED_ENGINES})")
     active_range = resolve_effort_range(role="builder", profile=effective_prof, engine=engine)
+    mechanical_low = False
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
@@ -1282,7 +1323,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             profile=effective_prof,
             engine=engine,
         )
-        effort, reason, mixed = dec.effort, dec.reason, dec.mixed_warning
+        effort, reason, mixed, mechanical_low = dec.effort, dec.reason, dec.mixed_warning, dec.mechanical_low
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         base_effort = tier_map[args.tier]
@@ -1393,7 +1434,15 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         )
         omp_only_mcp = bcfg.get("omp_only_mcp")
         strict_tools = bool(bcfg.get("strict_mcp", True)) and not omp_only_mcp
-        omp_thinking = str(bcfg.get("omp_thinking") or effort) if (not args.effort and bcfg.get("omp_thinking") == "auto") else effort
+        omp_thinking = (
+            "low"
+            if mechanical_low
+            else (
+                str(bcfg.get("omp_thinking") or effort)
+                if (not args.effort and bcfg.get("omp_thinking") == "auto")
+                else effort
+            )
+        )
         cmd = build_omp_command(
             model=model,
             effort=omp_thinking,
@@ -1426,6 +1475,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "effort": effort,
         "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
+        "mechanical_low": mechanical_low,
         "mixed_warning": mixed,
         **plan_extra,
         "command": cmd,

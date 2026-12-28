@@ -14,9 +14,9 @@
 
 ---
 
-## Factual Context Index (Read-Only Raw Facts — Exercise Full Autonomy)
+## Factual Context Index (Orchestrator Read-Only Raw Facts — Exercise Full *HOW* Autonomy)
 
-- `<relevant file paths, existing symbols, counts, or materials gathered in 1 read-only Orchestrator query>`
+- `<relevant file/symbol/asset paths, counts, configs, or materials gathered in 1 read-only Orchestrator query — raw location facts only, never micro-recipes>`
 
 ---
 
@@ -24,4 +24,4 @@
 
 - **Autonomy:** Inspect the canonical references and live repository directly; solve root causes cleanly using your own design and engineering judgment.
 - **Safety & Protected Zones:** Do NOT modify `<protected-paths>`, commit, push, or deploy. Preserve all existing hard invariants (`<list>`).
-- **Short Focused Session (Rule 5):** Keep this session tight (~20–50 turns). Avoid repeated mid-loop screenshots; take at most 1 final visual verification capture per changed view, save work cleanly, and report concisely what changed plus any remaining risks.
+- **Short Focused Session & Bounded 1× Sanity Check (Rule 5):** Keep this session tight (~20–50 turns). Perform at most **1 quick sanity check before save** suited to this stack (e.g., targeted compile/typecheck/smoke test, or at most 1 final capture per changed view)—avoid repeated mid-loop self-QA or full multi-angle audits (Orchestrator + Independent Reviewer handle full verification). Save work cleanly and report concisely what changed plus any remaining risks.

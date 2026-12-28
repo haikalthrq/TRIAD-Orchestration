@@ -8,8 +8,8 @@ A domain-agnostic, model-agnostic multi-agent operating protocol separating **co
 
 | Role | Responsibility | Boundaries |
 | :--- | :--- | :--- |
-| **Orchestrator** | Scopes short sessions, creates backups, builds read-only Factual Context Indexes, captures neutral visual evidence, executes zero-taste deterministic mechanical fixes, relays unfiltered verdicts (can run inside Antigravity, Claude Code, Codex, or any host agent) | Never micromanages Builder recipes; never steers Reviewer conclusions; never holds write lock concurrently with Builder |
-| **Builder (Executor CLI)** | Full autonomous creative & engineering ownership over scoped changes, self-verification, and saving work (`--engine claude \| codex \| agy \| omp`) | Single-writer lock; stripped of unused MCP tools, slash commands, skills, and browser/cloud deploy actions not required for the pass |
+| **Orchestrator** | Scopes short sessions, creates backups, builds read-only Factual Context Indexes, writes concise ~1-page briefs, captures neutral visual evidence, relays unfiltered verdicts (can run inside Antigravity, Claude Code, Codex, OMP, or any host agent) | Strict non-mutator on project deliverables (single-writer lock stays exclusively on Builder, including mechanical/zero-taste edits); never micromanages Builder recipes; never steers Reviewer conclusions |
+| **Builder (Executor CLI)** | Full autonomous creative & engineering ownership over scoped changes (including mechanical/zero-taste edits at mandatory `low` effort), bounded 1× quick sanity check before save, and saving work (`--engine claude \| codex \| agy \| omp`) | Single-writer lock; no repeated self-QA loops (leave full audits & multi-angle neutral captures to Orchestrator + Reviewer); stripped of unused MCP tools, slash commands, skills, and browser/cloud deploy actions not required for the pass |
 | **Independent Reviewer (Reviewer CLI)** | Adversarial visual & technical QA against ground-truth references, invariants, and artifacts (`--engine codex \| claude \| agy \| omp`) | Physically isolated read-only mode (zero write/MCP access, zero shared Builder conversation context, ephemeral by default) |
 
 ---
@@ -18,13 +18,13 @@ A domain-agnostic, model-agnostic multi-agent operating protocol separating **co
 
 Over-specifying Builder prompts with rigid micro-recipes suppresses creative/engineering judgment and propagates legacy assumptions.
 
-- Keep Builder briefs **concise (~1 page max)**:
+- The **Orchestrator** owns keeping Builder briefs **concise (~1 page max)** and supplying raw discovery context:
   1. Target repository/artifact & backup pointer,
   2. Non-negotiable safety boundaries & project invariants,
   3. Verbatim human goals + canonical references (for visual-parity / design-matching / 3D-reconstruction tasks, bundle canonical references into **1 compact Reference Board `<=1280px`** and explicitly require the Builder to inspect it first instead of relying on transcribed measurements alone),
   4. Unfiltered Reviewer defect list (if iterating),
-  5. Optional **Factual Context Index** — raw file/instance paths, counts, and existing materials gathered in 1 read-only Orchestrator query (saves 30–50 exploration turns **without** dictating solutions).
-- **Forbidden:** Step-by-step micro-recipes, hardcoded coordinates/layouts that bypass Builder inspection, or biased framing.
+  5. **Factual Context Index** (Orchestrator-supplied) — raw file/symbol/asset paths, counts, configs, or materials gathered in **1 fast read-only Orchestrator query** (saves 30–50 exploration turns across any stack **without** dictating *HOW* to implement).
+- **Forbidden:** Step-by-step micro-recipes, hardcoded coordinates/layouts that bypass Builder inspection, or biased framing. The Orchestrator defines *WHAT* and safety guardrails; the Builder retains full *HOW* autonomy.
 
 ---
 
@@ -76,8 +76,9 @@ LLM CLI cost scales **quadratically `O(N²)`** with session length when screensh
 2. **Adaptive Effort (`--tier auto`, `low | medium | high | xhigh`) + Escalation Ladder:**
    - **Builder defaults (`low` / `medium` / `high`):** `low` for cosmetic polish, copy, spacing, micro-fixes; `medium` for heavy 3D/math/geometry, refactors, migrations, concurrency; `high` for full-system redesigns from scratch OR explicit escalation (`--escalated-from medium`). Explicit `--effort xhigh` is supported when needed.
    - **Reviewer adaptive range (`effort_range` / `effort_ranges`) & hybrid tier routing (`models_by_tier`):** Because an isolated Codex Reviewer (`--ignore-user-config`) costs roughly an order of magnitude less per token than a flagship Builder, `core/orchestrator.py` defaults Codex Reviewer to **`high` ↔ `xhigh`** (`high` for targeted micro-fix/delta audits, `xhigh` for full visual reference diffs, milestone Pass 2 audits, or P0 disputes) while letting any profile customize `effort_range`, `effort_ranges[engine]`, or cross-engine-safe `models_by_tier[engine][effort]` (`effort_models` is also accepted as a backward-compatible alias — e.g., routing routine/delta `low`/`medium` reviews to `claude-sonnet-5-6` and automatically escalating `high`/P0/milestone reviews to `claude-opus-5-6`, with explicit `--model` always taking precedence).
-3. **Zero-Taste Mechanical Offload:** Execute deterministic mechanical housekeeping (backups, hash checks, reparenting, single numeric offsets, renaming) directly in Orchestrator scripts (`$0` Builder quota).
-4. **1-Turn Contact Sheets:** Orchestrator verifies capture framing via 1 `contact_sheet.jpg` read instead of reading N individual screenshots sequentially.
-5. **Anti-Ping-Pong Escalation:** Cap visual critic iterations at 1–2 passes; once structural defects are closed and only subjective taste remains, escalate directly to the human Owner.
-6. **Orchestrator Session Hygiene:** Even when TRIAD cuts Orchestrator turns by `36–44%`, keeping the Orchestrator inside one marathon thread causes cumulative `cache_read_tokens` per turn to grow linearly (`2–3×+`), offsetting turn-count savings on raw tokens. Compact (`/compact`) or start a fresh Orchestrator chat with a concise handoff every 1–2 cycles to keep context under `~150k–200k` tokens/turn.
-7. **Transparent Telemetry:** Append every run to a JSONL ledger (`--ledger`) to verify real cost/token/duration efficiency.
+3. **Strict Single-Writer Mechanical Routing (`effort = low` Mandatory):** Keep the Orchestrator strictly non-mutating on project deliverables (backups, hash checks, and read-only discovery stay on the Orchestrator). Route **all** project-mutating zero-taste/mechanical edits (renaming, deleting duplicates or unused items, moving/reparenting files or assets, bumping single constants, formatting/typo cleanups) through the **Builder** with **mandatory `effort = low` regardless of engine or model** (`claude | codex | agy | omp`). Under `--tier auto`, `core/orchestrator.py` enforces `low` automatically for purely mechanical briefs—even bypassing higher `builder.effort_range` floors or OMP auto-thinking—unless an explicit override (`--effort` / `--escalated-from`) is supplied.
+4. **Bounded 1× Builder Sanity Check Before Save:** Builder owns saving work cleanly plus at most **1 quick sanity check before save** adapted to the project stack (e.g., targeted compile/typecheck/smoke test, or at most 1 final capture per changed view). Do not run repeated mid-loop self-QA or full multi-angle audits inside Builder; full verification belongs to Orchestrator + Independent Reviewer.
+5. **1-Turn Contact Sheets:** Orchestrator verifies capture framing via 1 `contact_sheet.jpg` read instead of reading N individual screenshots sequentially.
+6. **Anti-Ping-Pong Escalation:** Cap visual critic iterations at 1–2 passes; once structural defects are closed and only subjective taste remains, escalate directly to the human Owner.
+7. **Orchestrator Session Hygiene:** Even when TRIAD cuts Orchestrator turns by `36–44%`, keeping the Orchestrator inside one marathon thread causes cumulative `cache_read_tokens` per turn to grow linearly (`2–3×+`), offsetting turn-count savings on raw tokens. Compact (`/compact`) or start a fresh Orchestrator chat with a concise handoff every 1–2 cycles to keep context under `~150k–200k` tokens/turn.
+8. **Transparent Telemetry:** Append every run to a JSONL ledger (`--ledger`) to verify real cost/token/duration efficiency.
