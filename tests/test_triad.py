@@ -3034,7 +3034,7 @@ class TestP2ClassifierTimeoutAndWorkflowState(unittest.TestCase):
                     ])
                 self.assertEqual(rc_r, 0)
                 p_ok = subprocess.run(
-                    [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "status", "--state-file", str(state_file), "--workdir", str(repo)],
+                    [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "status", "--state-file", str(state_file), "--workdir", str(repo), "--profile", prof],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
                 )
                 self.assertEqual(p_ok.returncode, 0)
@@ -3046,7 +3046,7 @@ class TestP2ClassifierTimeoutAndWorkflowState(unittest.TestCase):
                 # 3. Workspace changes AFTER review -> `triad status` flags drift (rc=2)
                 (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
                 p_drift = subprocess.run(
-                    [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "status", "--state-file", str(state_file), "--workdir", str(repo)],
+                    [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "status", "--state-file", str(state_file), "--workdir", str(repo), "--profile", prof],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
                 )
                 self.assertEqual(p_drift.returncode, 2)
@@ -3227,6 +3227,262 @@ class TestMaxEffortAndDirectedBuilderMode(unittest.TestCase):
         ps1_text = (REPO_ROOT / "core/invoke_agents.ps1").read_text(encoding="utf-8")
         self.assertIn("'max'", ps1_text)
         self.assertIn("--guidance-mode", ps1_text)
+        self.assertIn("--use-fallback", ps1_text)
+
+
+class TestPerPassReviewerAndTierEffortRouting(unittest.TestCase):
+    def test_models_by_tier_object_effort_remapping_and_cli_precedence(self) -> None:
+        role_cfg = {
+            "engine": "claude",
+            "default_model": "claude-sonnet-5-6[1m]",
+            "effort_ranges": {"claude": ["low", "max"]},
+            "models_by_tier": {
+                "claude": {
+                    "low": {"model": "claude-sonnet-5-6[1m]", "effort": "low"},
+                    "medium": {"model": "claude-sonnet-5-6[1m]", "effort": "medium"},
+                    "high": {"model": "claude-sonnet-5-6[1m]", "effort": "high"},
+                    "xhigh": {"model": "claude-opus-5-6", "effort": "low"},
+                    "max": {"model": "claude-opus-5-6", "effort": "medium"},
+                }
+            },
+        }
+        # Escalated xhigh -> Opus @ low, max -> Opus @ medium
+        m_xh, e_xh, rem_xh = orchestrator.resolve_tier_routing(
+            None, None, role_cfg, "claude", "claude", "xhigh", "auto"
+        )
+        self.assertEqual((m_xh, e_xh, rem_xh), ("claude-opus-5-6", "low", True))
+
+        m_max, e_max, rem_max = orchestrator.resolve_tier_routing(
+            None, None, role_cfg, "claude", "claude", "max", "auto"
+        )
+        self.assertEqual((m_max, e_max, rem_max), ("claude-opus-5-6", "medium", True))
+
+        # Explicit CLI --effort override beats tier remapping while keeping tier model
+        m_ov, e_ov, rem_ov = orchestrator.resolve_tier_routing(
+            None, "high", role_cfg, "claude", "claude", "xhigh", "auto"
+        )
+        self.assertEqual((m_ov, e_ov, rem_ov), ("claude-opus-5-6", "high", False))
+
+        # Explicit CLI --model override never silently remaps effort
+        m_mov, e_mov, rem_mov = orchestrator.resolve_tier_routing(
+            "claude-sonnet-5-6[1m]", None, role_cfg, "claude", "claude", "xhigh", "auto"
+        )
+        self.assertEqual((m_mov, e_mov, rem_mov), ("claude-sonnet-5-6[1m]", "xhigh", False))
+
+        # mechanical_low never escalates above low even if low tier object requests medium
+        mech_cfg = {
+            "engine": "claude",
+            "models_by_tier": {"claude": {"low": {"model": "claude-sonnet-5-6[1m]", "effort": "medium"}}},
+        }
+        m_mech, e_mech, rem_mech = orchestrator.resolve_tier_routing(
+            None, None, mech_cfg, "claude", "claude", "low", "auto", mechanical_low=True
+        )
+        self.assertEqual((m_mech, e_mech, rem_mech), ("claude-sonnet-5-6[1m]", "low", False))
+
+        # Backward-compatible flat object map applies only to configured engine
+        flat_cfg = {
+            "engine": "claude",
+            "models_by_tier": {"high": {"model": "claude-opus-5-6", "effort": "low"}},
+        }
+        self.assertEqual(
+            orchestrator.resolve_tier_routing(None, None, flat_cfg, "claude", "claude", "high", "auto"),
+            ("claude-opus-5-6", "low", True),
+        )
+        self.assertEqual(
+            orchestrator.resolve_tier_routing(None, None, flat_cfg, "codex", "claude", "high", "auto"),
+            (orchestrator.DEFAULT_ENGINE_MODELS["codex"], "high", False),
+        )
+
+        # Invalid remapped effort raises ValueError
+        bad_cfg = {"engine": "claude", "models_by_tier": {"claude": {"high": {"model": "claude-opus-5-6", "effort": "insane"}}}}
+        with self.assertRaises(ValueError):
+            orchestrator.resolve_tier_routing(None, None, bad_cfg, "claude", "claude", "high", "auto")
+
+        # Dry-run CLI records routing_tier alongside remapped effort
+        with tempfile.TemporaryDirectory() as td:
+            prompt = pathlib.Path(td) / "brief.md"
+            prompt.write_text("Full architectural overhaul with database migration.", encoding="utf-8")
+            prof_path = pathlib.Path(td) / "hybrid.profile.json"
+            prof_path.write_text(
+                json.dumps({
+                    "builder": {
+                        "engine": "claude",
+                        "effort_ranges": {"claude": ["low", "max"]},
+                        "models_by_tier": {
+                            "claude": {
+                                "low": {"model": "claude-sonnet-5-6[1m]", "effort": "low"},
+                                "medium": {"model": "claude-sonnet-5-6[1m]", "effort": "medium"},
+                                "high": {"model": "claude-opus-5-6", "effort": "low"},
+                            }
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            p_dry = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "builder", "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out"),
+                    "--profile", str(prof_path), "--tier", "auto", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan = json.loads(p_dry.stdout)
+            self.assertEqual(plan["model"], "claude-opus-5-6")
+            self.assertEqual(plan["effort"], "low")
+            self.assertEqual(plan["routing_tier"], "high")
+            self.assertEqual(plan["command"][plan["command"].index("--effort") + 1], "low")
+
+    def test_reviewer_per_pass_overrides_and_fallback_quota_hint(self) -> None:
+        prof = {
+            "reviewer": {
+                "max_images": 6,
+                "ephemeral": True,
+                "passes": {
+                    "visual": {
+                        "engine": "codex",
+                        "default_model": "gpt-6.3-astra",
+                        "effort_range": ["medium", "high"],
+                        "fallback": {
+                            "engine": "claude",
+                            "default_model": "claude-opus-5-6",
+                            "effort_range": ["medium", "high"],
+                        },
+                    },
+                    "binary": {
+                        "engine": "claude",
+                        "default_model": "claude-sonnet-5-6[1m]",
+                        "effort_range": ["medium", "high"],
+                        "fallback": {
+                            "engine": "codex",
+                            "default_model": "gpt-6.3-astra",
+                            "effort_range": ["low", "medium"],
+                        },
+                    },
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof_path = root / "passes.profile.json"
+            prof_path.write_text(json.dumps(prof), encoding="utf-8")
+            img = root / "view.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            prompt_low = root / "low.md"
+            prompt_low.write_text("Micro-fix spacing and contrast.", encoding="utf-8")
+            prompt_med = root / "med.md"
+            prompt_med.write_text(
+                "Full visual adversarial diff against reference photo; milestone refactor of state management, security, and concurrency.",
+                encoding="utf-8",
+            )
+
+            # 1. Visual primary -> codex gpt-6.3-astra [medium, high]
+            p_v1 = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--pass", "visual", "--images", str(img),
+                    "--prompt", str(prompt_low), "--out-dir", str(root / "out_v1"),
+                    "--profile", str(prof_path), "--tier", "auto", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            pv1 = json.loads(p_v1.stdout)
+            self.assertEqual(pv1["engine"], "codex")
+            self.assertEqual(pv1["model"], "gpt-6.3-astra")
+            self.assertEqual(pv1["effort"], "medium")
+            self.assertEqual(pv1["effort_range"], ["medium", "high"])
+            self.assertTrue(pv1["pass_override_applied"])
+            self.assertTrue(pv1["fallback_configured"])
+            self.assertFalse(pv1["using_fallback"])
+
+            # 2. Visual --use-fallback -> claude claude-opus-5-6 [medium, high]
+            p_vfb = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--pass", "visual", "--use-fallback", "--images", str(img),
+                    "--prompt", str(prompt_med), "--out-dir", str(root / "out_vfb"),
+                    "--profile", str(prof_path), "--tier", "auto", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            pvfb = json.loads(p_vfb.stdout)
+            self.assertEqual(pvfb["engine"], "claude")
+            self.assertEqual(pvfb["model"], "claude-opus-5-6")
+            self.assertEqual(pvfb["effort"], "high")
+            self.assertEqual(pvfb["effort_range"], ["medium", "high"])
+            self.assertTrue(pvfb["using_fallback"])
+
+            # 3. Binary primary -> claude claude-sonnet-5-6[1m] [medium, high]
+            p_b1 = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--pass", "binary",
+                    "--prompt", str(prompt_med), "--out-dir", str(root / "out_b1"),
+                    "--profile", str(prof_path), "--tier", "auto", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            pb1 = json.loads(p_b1.stdout)
+            self.assertEqual(pb1["engine"], "claude")
+            self.assertEqual(pb1["model"], "claude-sonnet-5-6[1m]")
+            self.assertEqual(pb1["effort"], "high")
+            self.assertEqual(pb1["effort_range"], ["medium", "high"])
+
+            # 4. Binary --use-fallback -> codex gpt-6.3-astra [low, medium]
+            p_bfb = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--pass", "binary", "--use-fallback",
+                    "--prompt", str(prompt_low), "--out-dir", str(root / "out_bfb"),
+                    "--profile", str(prof_path), "--tier", "auto", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            pbfb = json.loads(p_bfb.stdout)
+            self.assertEqual(pbfb["engine"], "codex")
+            self.assertEqual(pbfb["model"], "gpt-6.3-astra")
+            self.assertEqual(pbfb["effort"], "low")
+            self.assertEqual(pbfb["effort_range"], ["low", "medium"])
+            self.assertTrue(pbfb["using_fallback"])
+
+            # 5. `triad classify` respects passes + --use-fallback
+            p_cls = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "classify", "--role", "reviewer-binary", "--use-fallback",
+                    "--prompt", str(prompt_low), "--profile", str(prof_path),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            self.assertEqual(json.loads(p_cls.stdout)["effort"], "low")
+
+            # 6. Quota error on primary surfaces recommended_fallback in summary & ledger
+            lock_dir = root / "locks"
+            ledger = root / "quota.jsonl"
+            quota_bytes = b"ERROR: You've hit your usage limit. Try again later.\n"
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False), \
+                 mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), \
+                 mock.patch.object(
+                     orchestrator.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess(["codex"], 1, stdout=quota_bytes),
+                 ):
+                rc_q = orchestrator.main([
+                    "reviewer", "--pass", "visual", "--images", str(img),
+                    "--prompt", str(prompt_low), "--out-dir", str(root / "out_q"),
+                    "--workdir", str(root), "--profile", str(prof_path),
+                    "--ledger", str(ledger), "--run-name", "vis_quota",
+                ])
+            self.assertEqual(rc_q, 1)
+            rec = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(rec["status"], "blocked_quota")
+            self.assertEqual(rec["recommended_fallback"]["engine"], "claude")
+            self.assertEqual(rec["recommended_fallback"]["model"], "claude-opus-5-6")
+            self.assertEqual(rec["recommended_fallback"]["effort_range"], ["medium", "high"])
+
+            # 7. --use-fallback when none is configured raises ValueError
+            with self.assertRaises(ValueError):
+                orchestrator.merge_reviewer_pass({"engine": "codex"}, "binary", use_fallback=True)
 
 
 class TestRepoHygiene(unittest.TestCase):
