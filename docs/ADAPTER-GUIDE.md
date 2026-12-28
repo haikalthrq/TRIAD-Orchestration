@@ -60,8 +60,10 @@ adapters/<adapter-name>/
       "omp": "antigravity-cli/gemini-helium"
     },
     "effort_ranges": {
-      "codex": ["high", "xhigh"]
+      "codex": ["medium", "high"]
     },
+    "max_passes": 2,
+    "max_ledger_tokens": 250000,
     "models_by_tier": {
       "claude": {
         "low": "claude-sonnet-5-6",

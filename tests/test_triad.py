@@ -1312,9 +1312,36 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
         )
         self.assertNotIn("--no-session", cmd_rb)
         rb_tools = cmd_rb[cmd_rb.index("--tools") + 1].split(",")
-        self.assertEqual(rb_tools, ["read", "grep", "glob", "bash"])
+        # Default OMP binary reviewer omits bash because OMP has no OS-level read-only sandbox
+        self.assertEqual(rb_tools, ["read", "grep", "glob"])
+        self.assertNotIn("bash", rb_tools)
         self.assertNotIn("write", rb_tools)
         self.assertNotIn("edit", rb_tools)
+
+        cmd_rb_optin = orchestrator.build_omp_reviewer_command(
+            model="antigravity-cli/gemini-helium",
+            effort="high",
+            pass_kind="binary",
+            images=[],
+            ephemeral=True,
+            allow_bash=True,
+            omp_exe="omp",
+        )
+        rb_optin_tools = cmd_rb_optin[cmd_rb_optin.index("--tools") + 1].split(",")
+        self.assertEqual(rb_optin_tools, ["read", "grep", "glob", "bash"])
+        self.assertNotIn("write", rb_optin_tools)
+        self.assertNotIn("edit", rb_optin_tools)
+
+        # Visual pass NEVER includes bash even if allow_bash=True is passed
+        cmd_rv_optin = orchestrator.build_omp_reviewer_command(
+            model="antigravity-cli/gemini-helium",
+            effort="low",
+            pass_kind="visual",
+            images=["v1.jpg"],
+            allow_bash=True,
+            omp_exe="omp",
+        )
+        self.assertNotIn("bash", cmd_rv_optin[cmd_rv_optin.index("--tools") + 1].split(","))
 
         with self.assertRaises(ValueError):
             orchestrator.build_omp_reviewer_command(
@@ -1467,31 +1494,31 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             self.assertFalse(plan_ne["ephemeral"])
             self.assertNotIn("--ephemeral", plan_ne["command"])
 
-    def test_codex_reviewer_high_xhigh_range_and_overrides(self) -> None:
-        # Codex Reviewer defaults to adaptive high <-> xhigh range
+    def test_codex_reviewer_medium_high_range_and_overrides(self) -> None:
+        # Codex Reviewer defaults to subscription-safe adaptive medium <-> high range
         v_target = orchestrator.classify_effort(
             "Targeted check on portal wing wall.", role="reviewer-visual", engine="codex"
         )
-        self.assertEqual(v_target.effort, "high")
+        self.assertEqual(v_target.effort, "medium")
         v_full = orchestrator.classify_effort(
             "Full visual adversarial diff against reference photos.", role="reviewer-visual", engine="codex"
         )
-        self.assertEqual(v_full.effort, "xhigh")
+        self.assertEqual(v_full.effort, "high")
         b_delta = orchestrator.classify_effort(
             "Delta binary audit via diff_guard.", role="reviewer-binary", engine="codex"
         )
-        self.assertEqual(b_delta.effort, "high")
+        self.assertEqual(b_delta.effort, "medium")
         b_full = orchestrator.classify_effort(
             "Full-map milestone audit covering all 9 gates and SmoothGrid.", role="reviewer-binary", engine="codex"
         )
-        self.assertEqual(b_full.effort, "xhigh")
+        self.assertEqual(b_full.effort, "high")
         b_esc = orchestrator.classify_effort(
             "Delta binary audit via diff_guard.",
             role="reviewer-binary",
-            escalated_from="high",
+            escalated_from="medium",
             engine="codex",
         )
-        self.assertEqual(b_esc.effort, "xhigh")
+        self.assertEqual(b_esc.effort, "high")
 
         # Claude Reviewer keeps standard low/medium/high unless profile sets effort_range
         c_delta = orchestrator.classify_effort(
@@ -1499,15 +1526,15 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
         )
         self.assertEqual(c_delta.effort, "low")
 
-        # Profile effort_range / effort_ranges custom override
-        custom_prof = {"reviewer": {"effort_ranges": {"codex": ["medium", "high"], "claude": ["medium", "xhigh"]}}}
+        # Profile effort_range / effort_ranges custom override (including opt-in high..xhigh)
+        custom_prof = {"reviewer": {"effort_ranges": {"codex": ["high", "xhigh"], "claude": ["medium", "xhigh"]}}}
         self.assertEqual(
             orchestrator.classify_effort("Targeted check.", role="reviewer-visual", profile=custom_prof, engine="codex").effort,
-            "medium",
+            "high",
         )
         self.assertEqual(
             orchestrator.classify_effort("Full visual adversarial diff.", role="reviewer-visual", profile=custom_prof, engine="codex").effort,
-            "high",
+            "xhigh",
         )
         self.assertEqual(
             orchestrator.classify_effort("Full visual adversarial diff.", role="reviewer-visual", profile=custom_prof, engine="claude").effort,
@@ -1518,7 +1545,7 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             "xhigh",
         )
 
-        # CLI dry-run verifies codex reviewer picks high/xhigh automatically and --effort xhigh works explicitly
+        # CLI dry-run verifies codex reviewer picks medium/high automatically and --effort xhigh works explicitly
         prof_path = REPO_ROOT / "examples/generic-code-repo/profile.json"
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -1528,7 +1555,7 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
             b_full_p.write_text("Full visual adversarial diff against reference photos.", encoding="utf-8")
             out_dir = tdp / "runs"
 
-            p_hi = subprocess.run(
+            p_med = subprocess.run(
                 [
                     sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
                     "reviewer", "--prompt", str(b_micro), "--out-dir", str(out_dir),
@@ -1537,9 +1564,22 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
             )
+            plan_med = json.loads(p_med.stdout)
+            self.assertEqual(plan_med["effort"], "medium")
+            self.assertEqual(plan_med["effort_range"], ["medium", "high"])
+            self.assertEqual(plan_med["command"][plan_med["command"].index("--effort") + 1], "medium")
+
+            p_hi = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--prompt", str(b_full_p), "--out-dir", str(out_dir),
+                    "--pass", "visual", "--images", "v1.jpg",
+                    "--profile", str(prof_path), "--engine", "codex", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
             plan_hi = json.loads(p_hi.stdout)
             self.assertEqual(plan_hi["effort"], "high")
-            self.assertEqual(plan_hi["effort_range"], ["high", "xhigh"])
             self.assertEqual(plan_hi["command"][plan_hi["command"].index("--effort") + 1], "high")
 
             p_xhi = subprocess.run(
@@ -1547,7 +1587,7 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                     sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
                     "reviewer", "--prompt", str(b_full_p), "--out-dir", str(out_dir),
                     "--pass", "visual", "--images", "v1.jpg",
-                    "--profile", str(prof_path), "--engine", "codex", "--dry-run",
+                    "--profile", str(prof_path), "--engine", "codex", "--effort", "xhigh", "--dry-run",
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
             )
@@ -1562,7 +1602,7 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
             )
-            self.assertEqual(json.loads(p_cls.stdout)["effort"], "xhigh")
+            self.assertEqual(json.loads(p_cls.stdout)["effort"], "high")
 
             p_b_xhi = subprocess.run(
                 [
@@ -1573,6 +1613,108 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
             )
             self.assertEqual(json.loads(p_b_xhi.stdout)["effort"], "xhigh")
+
+    def test_reviewer_mechanical_pass_cap_token_budget_delta_scope_and_content_filter(self) -> None:
+        # 1. Content filter detection (OpenAI cybersecurity false-positive guard)
+        cf = orchestrator.detect_content_filter_error(
+            "ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong..."
+        )
+        self.assertEqual(cf["error_kind"], "content_filter")
+        self.assertIn("rephrase", cf["retry_hint"])
+        self.assertEqual(orchestrator.detect_content_filter_error("VERDICT: PASS (0 P0, 0 P1)"), {})
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            prompt_p = tdp / "audit.md"
+            # Intentionally contains heavy signals ("architectural overhaul", "database migration", "P0")
+            # to verify Pass 2 auto-delta still clamps Codex effort to medium!
+            prompt_p.write_text(
+                "Verify prior P0 database migration and architectural overhaul fixes.\n",
+                encoding="utf-8",
+            )
+            out_dir = tdp / "runs"
+            ledger = tdp / "ledger.jsonl"
+
+            # Pass 1 (empty ledger): scope=full, effort=high, allowed
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--prompt", str(prompt_p), "--out-dir", str(out_dir),
+                    "--pass", "binary", "--engine", "codex", "--ledger", str(ledger), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan1 = json.loads(p1.stdout)
+            self.assertEqual(plan1["scope"], "full")
+            self.assertEqual(plan1["effort"], "high")
+            self.assertFalse(plan1["budget_guard"]["would_block"])
+
+            # Seed ledger with 1 completed pass + 1 zero-token startup crash (should only count as 1 pass)
+            orchestrator.append_ledger(ledger, {"role": "reviewer-binary", "rc": 0, "tokens": 90000})
+            orchestrator.append_ledger(ledger, {"role": "reviewer-binary", "rc": 1, "tokens": 0})
+
+            # Pass 2 (--scope auto): automatically switches to delta and clamps effort to medium floor!
+            p2 = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--prompt", str(prompt_p), "--out-dir", str(out_dir),
+                    "--pass", "binary", "--engine", "codex", "--ledger", str(ledger), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan2 = json.loads(p2.stdout)
+            self.assertEqual(plan2["scope"], "delta")
+            self.assertEqual(plan2["effort"], "medium")
+            self.assertEqual(plan2["budget_guard"]["prior_role_passes"], 1)
+            self.assertFalse(plan2["budget_guard"]["would_block"])
+
+            # Seed 2nd pass (even a mid-run content_filter burn with tokens > 0 counts!)
+            orchestrator.append_ledger(
+                ledger,
+                {"role": "reviewer-binary", "rc": 1, "tokens": 95000, "error_kind": "content_filter"},
+            )
+
+            # Pass 3 without --allow-extra-pass MUST be mechanically refused (exit code 2) BEFORE spawning CLI
+            captured_stdin: list[bytes] = []
+            prof_arg = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+
+            def _fake_run(cmd, input=None, **kwargs):
+                captured_stdin.append(input or b"")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"codex\nPASS\ntokens used\n12,345\n")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_fake_run):
+                rc_block = orchestrator.main(
+                    [
+                        "reviewer", "--prompt", str(prompt_p), "--out-dir", str(out_dir),
+                        "--pass", "binary", "--engine", "codex", "--profile", prof_arg, "--ledger", str(ledger),
+                    ]
+                )
+                self.assertEqual(rc_block, 2)
+                self.assertEqual(len(captured_stdin), 0, "Blocked reviewer pass must never spawn CLI")
+
+                # Explicit --allow-extra-pass runs and injects DELTA VERIFICATION MODE guard
+                rc_ok = orchestrator.main(
+                    [
+                        "reviewer", "--prompt", str(prompt_p), "--out-dir", str(out_dir),
+                        "--pass", "binary", "--engine", "codex", "--profile", prof_arg, "--ledger", str(ledger),
+                        "--allow-extra-pass",
+                    ]
+                )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(len(captured_stdin), 1)
+                self.assertIn(b"DELTA VERIFICATION MODE", captured_stdin[0])
+
+            # Token budget cap check (even with 1 pass, >=250k cumulative reviewer tokens blocks)
+            ledger_tok = tdp / "ledger_tok.jsonl"
+            orchestrator.append_ledger(ledger_tok, {"role": "reviewer-binary", "rc": 0, "tokens": 260000})
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_fake_run):
+                rc_tok_block = orchestrator.main(
+                    [
+                        "reviewer", "--prompt", str(prompt_p), "--out-dir", str(out_dir),
+                        "--pass", "binary", "--engine", "codex", "--profile", prof_arg, "--ledger", str(ledger_tok),
+                    ]
+                )
+                self.assertEqual(rc_tok_block, 2)
 
 
 class TestModelsByTierAndPlaytestMode(unittest.TestCase):
@@ -2212,7 +2354,468 @@ class TestGlobalCliAndInstaller(unittest.TestCase):
             dprof = install_global.default_global_profile_dict()
             self.assertEqual(dprof["builder"]["engine"], "claude")
             self.assertEqual(dprof["reviewer"]["engine"], "codex")
-            self.assertEqual(dprof["reviewer"]["effort_ranges"]["codex"], ["high", "xhigh"])
+            self.assertEqual(dprof["reviewer"]["effort_ranges"]["codex"], ["medium", "high"])
+            self.assertEqual(dprof["reviewer"]["max_passes"], 2)
+            self.assertEqual(dprof["reviewer"]["max_ledger_tokens"], 250000)
+
+
+class TestP1AuditReliabilityDiffGuardAndLocks(unittest.TestCase):
+    def _git(self, cwd: pathlib.Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(cwd), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _init_repo(self, repo: pathlib.Path) -> None:
+        self._git(repo, "init")
+        self._git(repo, "config", "user.email", "ci@example.com")
+        self._git(repo, "config", "user.name", "CI")
+
+    def test_normalized_nonzero_exit_on_rc0_agent_errors_all_engines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "prompt.md"
+            prompt.write_text("Check invariants carefully.", encoding="utf-8")
+            prof = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+            lock_dir = root / "locks"
+
+            omp_429_bytes = (
+                json.dumps({
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [],
+                        "stopReason": "error",
+                        "errorMessage": "HTTP 429 Too Many Requests: try again in 10 minutes",
+                    },
+                })
+                + "\n"
+            ).encode("utf-8")
+            claude_err_bytes = (
+                json.dumps({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "num_turns": 1,
+                    "total_cost_usd": 0.01,
+                    "result": "You've hit your limit - resets 5pm (UTC)",
+                })
+                + "\n"
+            ).encode("utf-8")
+            agy_err_bytes = (
+                json.dumps({
+                    "event": "result",
+                    "result": {"status": "ERROR", "response": "", "error": "upstream failure"},
+                })
+                + "\n"
+            ).encode("utf-8")
+            codex_empty_bytes = b"tokens used\n120\n"
+
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False):
+                # 1. OMP Builder & Reviewer with CLI exit 0 + stopReason=error + 429
+                for subcmd, extra in (
+                    ("builder", ["--engine", "omp"]),
+                    ("reviewer", ["--engine", "omp", "--pass", "binary"]),
+                ):
+                    ledger = root / f"omp_{subcmd}.jsonl"
+                    fake = subprocess.CompletedProcess(args=["omp"], returncode=0, stdout=omp_429_bytes)
+                    with mock.patch.object(orchestrator, "resolve_executable", return_value="omp"), mock.patch.object(
+                        orchestrator.subprocess, "run", return_value=fake
+                    ):
+                        rc = orchestrator.main([
+                            subcmd, *extra, "--effort", "low",
+                            "--prompt", str(prompt), "--out-dir", str(root / f"out_omp_{subcmd}"),
+                            "--workdir", str(root), "--profile", prof, "--ledger", str(ledger),
+                            "--run-name", f"omp_{subcmd}",
+                        ])
+                    self.assertNotEqual(rc, 0, f"OMP {subcmd} must return nonzero on rc=0 error")
+                    rec = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+                    self.assertEqual(rec["raw_rc"], 0)
+                    self.assertEqual(rec["rc"], 1)
+                    self.assertTrue(rec["is_error"])
+                    self.assertEqual(rec["error_kind"], "quota_exceeded")
+                    self.assertEqual(rec["status"], "blocked_quota")
+                    if subcmd == "reviewer":
+                        self.assertFalse(rec["verdict_valid"])
+                        self.assertEqual(rec["review_acceptance"], "invalid_run")
+                        self.assertEqual(rec["full_len"], 0)
+
+                # 2. Claude Builder & Reviewer with CLI exit 0 + is_error=true
+                for subcmd, extra in (
+                    ("builder", ["--engine", "claude"]),
+                    ("reviewer", ["--engine", "claude", "--pass", "binary"]),
+                ):
+                    ledger = root / f"claude_{subcmd}.jsonl"
+                    fake = subprocess.CompletedProcess(args=["claude"], returncode=0, stdout=claude_err_bytes)
+                    with mock.patch.object(orchestrator, "resolve_executable", return_value="claude"), mock.patch.object(
+                        orchestrator.subprocess, "run", return_value=fake
+                    ):
+                        rc = orchestrator.main([
+                            subcmd, *extra, "--effort", "low",
+                            "--prompt", str(prompt), "--out-dir", str(root / f"out_cl_{subcmd}"),
+                            "--workdir", str(root), "--profile", prof, "--ledger", str(ledger),
+                            "--run-name", f"cl_{subcmd}",
+                        ])
+                    self.assertNotEqual(rc, 0)
+                    rec = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+                    self.assertEqual(rec["raw_rc"], 0)
+                    self.assertEqual(rec["rc"], 1)
+                    self.assertTrue(rec["is_error"])
+                    self.assertEqual(rec["error_kind"], "quota_exceeded")
+                    self.assertEqual(rec["status"], "blocked_quota")
+
+                # 3. AGY Reviewer with CLI exit 0 + status=ERROR
+                ledger_agy = root / "agy_rev.jsonl"
+                fake_agy = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout=agy_err_bytes)
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="agy"), mock.patch.object(
+                    orchestrator.subprocess, "run", return_value=fake_agy
+                ):
+                    rc_agy = orchestrator.main([
+                        "reviewer", "--engine", "agy", "--pass", "binary", "--effort", "low",
+                        "--prompt", str(prompt), "--out-dir", str(root / "out_agy"),
+                        "--workdir", str(root), "--profile", prof, "--ledger", str(ledger_agy),
+                        "--run-name", "agy_rev",
+                    ])
+                self.assertEqual(rc_agy, 1)
+                rec_agy = json.loads(ledger_agy.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_agy["raw_rc"], 0)
+                self.assertEqual(rec_agy["status"], "failed")
+                self.assertFalse(rec_agy["verdict_valid"])
+
+                # 4. Codex Reviewer with CLI exit 0 + empty output
+                ledger_cx = root / "codex_empty.jsonl"
+                fake_cx = subprocess.CompletedProcess(args=["codex"], returncode=0, stdout=codex_empty_bytes)
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), mock.patch.object(
+                    orchestrator.subprocess, "run", return_value=fake_cx
+                ):
+                    rc_cx = orchestrator.main([
+                        "reviewer", "--engine", "codex", "--pass", "binary", "--effort", "medium",
+                        "--prompt", str(prompt), "--out-dir", str(root / "out_cx"),
+                        "--workdir", str(root), "--profile", prof, "--ledger", str(ledger_cx),
+                        "--run-name", "cx_empty",
+                    ])
+                self.assertEqual(rc_cx, 1)
+                rec_cx = json.loads(ledger_cx.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_cx["error_kind"], "empty_reviewer_output")
+                self.assertFalse(rec_cx["verdict_valid"])
+
+    def test_codex_stale_output_never_reused_on_failed_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stale_out = root / "stale_out.md"
+            stale_out.write_text("VERIFIED PASS 100/100 FROM OLD RUN", encoding="utf-8")
+
+            # Direct parser regression: quota failure log must ignore stale out_md
+            quota_raw = (
+                b"codex\nStarting review...\n"
+                b"ERROR: You've hit your usage limit. Try again at 5:43 PM.\n"
+                b"tokens used\n9,200\n"
+            )
+            parsed = orchestrator.parse_codex_log(quota_raw, stale_out)
+            self.assertTrue(parsed["is_error"])
+            self.assertEqual(parsed["final_text"], "")
+
+            # Direct parser regression: run_failed=True or empty raw must ignore stale out_md
+            self.assertEqual(orchestrator.parse_codex_log(b"", stale_out)["final_text"], "")
+            self.assertEqual(
+                orchestrator.parse_codex_log(b"codex\nPartial\ntokens used\n10\n", stale_out, run_failed=True)["final_text"],
+                "",
+            )
+
+            # End-to-end retry with the same --run-name: run 1 succeeds, run 2 hits quota with rc=0
+            out_dir = root / "out"
+            prompt = root / "prompt.md"
+            prompt.write_text("Audit binary invariants.", encoding="utf-8")
+            ledger = root / "ledger.jsonl"
+            prof = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+            lock_dir = root / "locks"
+
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False):
+                ok_proc = subprocess.CompletedProcess(
+                    args=["codex"],
+                    returncode=0,
+                    stdout=b"user\naudit\n\ncodex\nVERDICT: REJECT - P1 bug found in parser.\ntokens used\n1,500\n",
+                )
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), mock.patch.object(
+                    orchestrator.subprocess, "run", return_value=ok_proc
+                ):
+                    rc1 = orchestrator.main([
+                        "reviewer", "--engine", "codex", "--pass", "binary", "--effort", "medium",
+                        "--prompt", str(prompt), "--out-dir", str(out_dir), "--workdir", str(root),
+                        "--profile", prof, "--ledger", str(ledger), "--run-name", "same_name",
+                        "--run-id", "run-pass-1",
+                    ])
+                self.assertEqual(rc1, 0)
+                self.assertTrue((out_dir / "same_name_full.md").exists())
+                self.assertTrue((out_dir / "runs" / "same_name_run-pass-1" / "same_name_full.md").exists())
+
+                fail_proc = subprocess.CompletedProcess(args=["codex"], returncode=0, stdout=quota_raw)
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), mock.patch.object(
+                    orchestrator.subprocess, "run", return_value=fail_proc
+                ):
+                    rc2 = orchestrator.main([
+                        "reviewer", "--engine", "codex", "--pass", "binary", "--effort", "medium",
+                        "--prompt", str(prompt), "--out-dir", str(out_dir), "--workdir", str(root),
+                        "--profile", prof, "--ledger", str(ledger), "--run-name", "same_name",
+                        "--run-id", "run-fail-2", "--allow-extra-pass",
+                    ])
+                self.assertEqual(rc2, 1)
+                # Top-level stale verdict must NOT exist after failed retry
+                self.assertFalse((out_dir / "same_name_full.md").exists())
+                # Prior run's isolated archive remains preserved and bound to its run_id
+                self.assertTrue((out_dir / "runs" / "same_name_run-pass-1" / "same_name_full.md").exists())
+                entries = [json.loads(l) for l in ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertEqual(len(entries), 2)
+                self.assertEqual(entries[0]["run_id"], "run-pass-1")
+                self.assertTrue(entries[0]["verdict_valid"])
+                self.assertEqual(entries[0]["review_acceptance"], "inspect_verdict")
+                self.assertEqual(entries[1]["run_id"], "run-fail-2")
+                self.assertFalse(entries[1]["verdict_valid"])
+                self.assertEqual(entries[1]["full_len"], 0)
+                self.assertEqual(entries[1]["status"], "blocked_quota")
+
+    def test_diff_guard_renames_spaces_unicode_verifier_mutation_and_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            self._init_repo(repo)
+            (repo / "locked").mkdir()
+            (repo / "locked/keep.txt").write_text("v1\n", encoding="utf-8")
+            (repo / "settings.json").write_text('{"env":"prod"}\n', encoding="utf-8")
+            (repo / "protected dir").mkdir()
+            (repo / "protected dir/my config.json").write_text("{}\n", encoding="utf-8")
+            (repo / "safe.txt").write_text("ok\n", encoding="utf-8")
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            prof = {
+                "guards": {
+                    "forbidden_tracked_globs": ["*.env"],
+                    "protected_paths": ["settings.json", "locked/*", "protected dir/*"],
+                    "watch_hashes": ["app.py"],
+                },
+                "verifier": {"command": None},
+            }
+
+            # 1. Allowed rename stays PASS
+            self._git(repo, "mv", "safe.txt", "safe_renamed.txt")
+            r_allow = diff_guard.run_diff_guard(repo, profile=prof)
+            self.assertEqual(r_allow["verdict"], "PASS")
+            self.assertEqual(r_allow["protected_path_violations"], [])
+            self.assertEqual(r_allow["renamed_files"], [{"status": "R", "from": "safe.txt", "to": "safe_renamed.txt"}])
+            self._git(repo, "mv", "safe_renamed.txt", "safe.txt")
+
+            # 2. Protected file renamed OUT (working tree) -> FAIL
+            self._git(repo, "mv", "settings.json", "new.json")
+            r_mv_wt = diff_guard.run_diff_guard(repo, profile=prof)
+            self.assertEqual(r_mv_wt["verdict"], "FAIL")
+            self.assertIn("settings.json", r_mv_wt["protected_path_violations"])
+            self.assertIn("settings.json", r_mv_wt["changed_files"])
+            self.assertIn("new.json", r_mv_wt["changed_files"])
+
+            # 3. Protected file renamed OUT (committed, checked via --base-ref) -> FAIL
+            self._git(repo, "commit", "-m", "rename protected")
+            r_mv_base = diff_guard.run_diff_guard(repo, profile=prof, base_ref=base_sha)
+            self.assertEqual(r_mv_base["verdict"], "FAIL")
+            self.assertIn("settings.json", r_mv_base["protected_path_violations"])
+            self._git(repo, "reset", "--hard", base_sha)
+
+            # 4. File moved INTO protected path -> FAIL
+            self._git(repo, "mv", "safe.txt", "locked/safe.txt")
+            r_mv_in = diff_guard.run_diff_guard(repo, profile=prof)
+            self.assertEqual(r_mv_in["verdict"], "FAIL")
+            self.assertIn("locked/safe.txt", r_mv_in["protected_path_violations"])
+            self._git(repo, "reset", "--hard", base_sha)
+
+            # 5. Protected path with spaces modified -> FAIL
+            (repo / "protected dir/my config.json").write_text('{"changed":true}\n', encoding="utf-8")
+            r_space = diff_guard.run_diff_guard(repo, profile=prof)
+            self.assertEqual(r_space["verdict"], "FAIL")
+            self.assertIn("protected dir/my config.json", r_space["protected_path_violations"])
+            self._git(repo, "checkout", "--", "protected dir/my config.json")
+
+            # 6. Forbidden tracked file with Unicode -> FAIL
+            (repo / "café.env").write_text("SECRET=1\n", encoding="utf-8")
+            self._git(repo, "add", "café.env")
+            r_uni = diff_guard.run_diff_guard(repo, profile=prof)
+            self.assertEqual(r_uni["verdict"], "FAIL")
+            self.assertIn("café.env", r_uni["forbidden_tracked_violations"])
+            self._git(repo, "rm", "-f", "café.env")
+
+            # 7. Custom verifier mutates a protected file and exits 0 -> FAIL
+            prof_mut = {
+                **prof,
+                "verifier": {
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "open('locked/keep.txt', 'w', encoding='utf-8').write('tampered\\n')",
+                    ]
+                },
+            }
+            r_mut = diff_guard.run_diff_guard(repo, profile=prof_mut, run_custom_verifier=True)
+            self.assertEqual(r_mut["verdict"], "FAIL")
+            self.assertIn("locked/keep.txt", r_mut["verifier_mutated_files"])
+            self.assertIn("locked/keep.txt", r_mut["protected_path_violations"])
+            self.assertEqual(r_mut["checks"]["verifier_readonly"], "failed")
+            self._git(repo, "checkout", "--", "locked/keep.txt")
+
+            # 8. Unconfigured verifier & missing watched hash vs strict required_hashes
+            prof_inc = {
+                "guards": {
+                    "forbidden_tracked_globs": ["*.env"],
+                    "protected_paths": ["locked/*"],
+                    "watch_hashes": ["missing_optional.bin"],
+                },
+                "verifier": {"command": None},
+            }
+            r_inc = diff_guard.run_diff_guard(repo, profile=prof_inc, run_custom_verifier=True)
+            self.assertEqual(r_inc["verdict"], "PASS")
+            self.assertEqual(r_inc["verdict_scope"], "git_only_incomplete")
+            self.assertFalse(r_inc["technical_checks_complete"])
+            self.assertEqual(r_inc["checks"]["custom_verifier"], "unconfigured")
+            self.assertEqual(r_inc["checks"]["watched_hashes"], "incomplete")
+            self.assertIn("custom_verifier", r_inc["incomplete_checks"])
+            self.assertIn("watched_hashes", r_inc["incomplete_checks"])
+
+            # Strict --require-verifier fails when unconfigured
+            r_req_v = diff_guard.run_diff_guard(
+                repo, profile=prof_inc, run_custom_verifier=True, require_verifier=True
+            )
+            self.assertEqual(r_req_v["verdict"], "FAIL")
+
+            # Strict required_hashes fails on mismatch or missing file
+            r_req_h = diff_guard.run_diff_guard(
+                repo, profile=prof, required_hashes=["app.py=0000", "missing_required.bin"]
+            )
+            self.assertEqual(r_req_h["verdict"], "FAIL")
+            self.assertEqual(r_req_h["checks"]["required_hashes"], "failed")
+            self.assertEqual(len(r_req_h["required_hash_violations"]), 2)
+
+    def test_workspace_lock_blocks_concurrent_runs_and_reclaims_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+
+            lock_dir = pathlib.Path(td) / "locks"
+            prompt = pathlib.Path(td) / "prompt.md"
+            prompt.write_text("Micro-fix typo in README.", encoding="utf-8")
+            prof = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+
+            # 1. Active lock held by current live PID blocks both builder and reviewer with rc=3
+            active_lock = orchestrator.WorkspaceLock(repo, role="builder", engine="claude", run_id="holder-1", lock_dir=lock_dir)
+            active_lock.acquire()
+            try:
+                # Lock file must NOT pollute git status in repo
+                st = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True)
+                self.assertEqual(st.strip(), "")
+
+                with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False):
+                    rc_b = orchestrator.main([
+                        "builder", "--engine", "claude", "--prompt", str(prompt),
+                        "--out-dir", str(pathlib.Path(td) / "out_b"), "--workdir", str(repo),
+                        "--profile", prof,
+                    ])
+                    rc_r = orchestrator.main([
+                        "reviewer", "--engine", "codex", "--pass", "binary", "--prompt", str(prompt),
+                        "--out-dir", str(pathlib.Path(td) / "out_r"), "--workdir", str(repo),
+                        "--profile", prof,
+                    ])
+                self.assertEqual(rc_b, 3)
+                self.assertEqual(rc_r, 3)
+            finally:
+                active_lock.release()
+            self.assertFalse(active_lock.lock_path.exists())
+
+            # 2. Stale lock with dead PID is reclaimed automatically
+            stale = orchestrator.WorkspaceLock(repo, role="builder", engine="claude", run_id="dead-1", lock_dir=lock_dir)
+            stale.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            stale.lock_path.write_text(json.dumps({"pid": 99999999, "role": "builder", "run_id": "dead-1"}), encoding="utf-8")
+            fresh = orchestrator.WorkspaceLock(repo, role="reviewer-binary", engine="codex", run_id="live-2", lock_dir=lock_dir)
+            with mock.patch.object(orchestrator, "_pid_is_alive", return_value=False):
+                payload = fresh.acquire()
+            self.assertEqual(payload["run_id"], "live-2")
+            fresh.release()
+            self.assertFalse(fresh.lock_path.exists())
+
+    def test_reviewer_post_run_mutation_guard_and_omp_isolation_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+
+            prompt = pathlib.Path(td) / "prompt.md"
+            prompt.write_text("Audit app.py read-only.", encoding="utf-8")
+            out_dir = pathlib.Path(td) / "out"
+            ledger = pathlib.Path(td) / "ledger.jsonl"
+            lock_dir = pathlib.Path(td) / "locks"
+            prof = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+
+            # 1. OMP dry-run default omits bash (no warning); opt-in adds bash + explicit warning
+            p_def = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--engine", "omp", "--pass", "binary",
+                    "--prompt", str(prompt), "--out-dir", str(out_dir), "--workdir", str(repo),
+                    "--profile", prof, "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_def = json.loads(p_def.stdout)
+            self.assertEqual(plan_def["omp_tools"], ["read", "grep", "glob"])
+            self.assertIsNone(plan_def["isolation_guarantee"]["warning"])
+
+            p_bash = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "core/orchestrator.py"),
+                    "reviewer", "--engine", "omp", "--pass", "binary", "--omp-allow-reviewer-bash",
+                    "--prompt", str(prompt), "--out-dir", str(out_dir), "--workdir", str(repo),
+                    "--profile", prof, "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            plan_bash = json.loads(p_bash.stdout)
+            self.assertEqual(plan_bash["omp_tools"], ["read", "grep", "glob", "bash"])
+            self.assertIsNotNone(plan_bash["isolation_guarantee"]["warning"])
+            self.assertIn("NO OS-level read-only", p_bash.stderr)
+
+            # 2. Simulated Reviewer mutating a file inside repo fails post-run mutation guard even on rc=0
+            real_run = subprocess.run
+
+            def _mutating_reviewer_run(cmd, *a, **kw):
+                if isinstance(cmd, list) and cmd and cmd[0] == "omp":
+                    (repo / "app.py").write_text("x = 999  # reviewer tampered\n", encoding="utf-8")
+                    body = json.dumps({
+                        "type": "turn_end",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "VERDICT: PASS"}],
+                            "stopReason": "stop",
+                        },
+                    }) + "\n"
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=body.encode("utf-8"))
+                return real_run(cmd, *a, **kw)
+
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False), mock.patch.object(
+                orchestrator, "resolve_executable", return_value="omp"
+            ), mock.patch.object(orchestrator.subprocess, "run", side_effect=_mutating_reviewer_run):
+                rc = orchestrator.main([
+                    "reviewer", "--engine", "omp", "--pass", "binary", "--omp-allow-reviewer-bash",
+                    "--effort", "low", "--prompt", str(prompt), "--out-dir", str(out_dir),
+                    "--workdir", str(repo), "--profile", prof, "--ledger", str(ledger),
+                    "--run-name", "mut_test",
+                ])
+            self.assertEqual(rc, 1)
+            rec = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertTrue(rec["reviewer_mutated_workspace"])
+            self.assertIn("app.py", rec["reviewer_mutated_files"])
+            self.assertEqual(rec["error_kind"], "reviewer_workspace_mutation")
+            self.assertFalse(rec["verdict_valid"])
 
 
 class TestRepoHygiene(unittest.TestCase):
