@@ -45,6 +45,17 @@ DEFAULT_HIGH_PATTERNS = [
     r"\bp0[- ]blocker\b",
     r"\bstructural failure recovery\b",
     r"\bmigration from scratch\b",
+    r"\bzero[- ]downtime\b",
+    # Indonesian / mixed ID-EN high-risk patterns
+    r"\brancang ulang(?:\s+(?:seluruh|total|dari awal|penuh))?\b",
+    r"\bbangun ulang(?:\s+(?:seluruh|total|dari awal|penuh))?\b",
+    r"\brombak(?:\s+(?:total|seluruh|arsitektur|penuh))?\b",
+    r"\bmigrasikan?\s+(?:seluruh|semua)\s+data\b",
+    r"\bmigrasi\s+(?:total|penuh|dari awal)\b",
+    r"\btanpa downtime\b",
+    r"\blintas[- ]sistem\b",
+    r"\bkonflik multi[- ]sistem\b",
+    r"\bpemulihan kegagalan struktural\b",
 ]
 
 DEFAULT_MEDIUM_PATTERNS = [
@@ -61,6 +72,26 @@ DEFAULT_MEDIUM_PATTERNS = [
     r"\bcollision\b",
     r"\bsecurity\b",
     r"\bauth(?:entication|orization)?\b",
+    r"\brace condition\b",
+    # Indonesian / mixed ID-EN engineering patterns
+    r"\bskema\s+(?:basis data|database|db)\b",
+    r"\bubah skema\b",
+    r"\bmigrasi(?:kan)?\b",
+    r"\bkonkurensi\b",
+    r"\bkeamanan\b",
+    r"\b(?:au|o)tentikasi\b",
+    r"\botorisasi\b",
+    r"\bgeometri\b",
+    r"\bkolisi\b",
+    r"\bfisika\b",
+    r"\brefaktor(?:isasi)?\b",
+    r"\brestrukturisasi\b",
+    r"\barsitektur\b",
+    r"\binfrastruktur\b",
+    r"\bjaringan\b",
+    r"\bsinkronisasi\b",
+    r"\btransaksi\b",
+    r"\bpipeline\b",
 ]
 
 DEFAULT_LOW_PATTERNS = [
@@ -73,12 +104,23 @@ DEFAULT_LOW_PATTERNS = [
     r"\bcopy\b",
     r"\btypo\b",
     r"\bpadding\b",
+    r"\bcss\b",
+    r"\bcontrast\b",
     r"\bfoliage\b",
     r"\bdecor\b",
     r"\breseat\b",
     r"\bmarking\b",
     r"\bcurb\b",
     r"\blabel\b",
+    # Indonesian / mixed ID-EN lightweight patterns
+    r"\bmikro[- ]?fix\b",
+    r"\bkosmetik\b",
+    r"\bpoles(?:an)?\b",
+    r"\bwarna\b",
+    r"\bjarak\b",
+    r"\bterjemahan\b",
+    r"\bsalah ketik\b",
+    r"\bperbaikan (?:kecil|minor|ringan)\b",
 ]
 
 DEFAULT_MECHANICAL_PATTERNS = [
@@ -99,6 +141,17 @@ DEFAULT_MECHANICAL_PATTERNS = [
     r"\bformat(?:ting)? only\b",
     r"\bcleanup unused\b",
     r"\bdead code removal\b",
+    # Indonesian / mixed ID-EN mechanical patterns
+    r"\bmekanis\b",
+    r"\bganti nama\b",
+    r"\bubah nama\b",
+    r"\bhapus duplikat\b",
+    r"\bhapus (?:kode |file |aset |impor )?tidak terpakai\b",
+    r"\bhapus yatim\b",
+    r"\bpindah(?:kan)? file\b",
+    r"\bnaikkan (?:versi|konstanta|timeout|batas)\b",
+    r"\bperbaiki typo\b",
+    r"\bformat(?:ting)? saja\b",
 ]
 
 SUPPORTED_ENGINES = ("claude", "codex", "agy", "omp")
@@ -193,6 +246,11 @@ DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES: dict[str, tuple[str, str]] = {
 
 DEFAULT_REVIEWER_MAX_PASSES = 2
 DEFAULT_REVIEWER_MAX_LEDGER_TOKENS = 250_000
+DEFAULT_BUILDER_TIMEOUT_SEC = 1800
+DEFAULT_REVIEWER_TIMEOUT_SEC = 900
+DEFAULT_TIMEOUT_GRACE_SEC = 10
+
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 def resolve_effort_range(
@@ -386,6 +444,43 @@ class EffortDecision:
     mixed_warning: bool
     signals: dict[str, int]
     mechanical_low: bool = False
+    ambiguous: bool = False
+
+
+_NEGATION_STOP_LOOKAHEAD = (
+    r"(?=[.;!\n]"
+    r"|\b(?:tapi|tetapi|namun|melainkan|but|instead|rather)\b"
+    r"|,\s*(?:cukup|hanya|cuma|just|only|rombak|rancang|bangun|perbaiki|ubah|tambahkan|implement|fix|update|tweak|polish|refactor|migrate)\b"
+    r"|$)"
+)
+
+_NEGATED_CLAUSE_PATTERNS = (
+    re.compile(
+        r"\b(?:do\s+not|don't|never|avoid|must\s+not|mustn't|should\s+not|"
+        r"not\s+(?:a|an|just|merely|only)|"
+        r"without\s+(?:modifying|changing|touching|editing|altering|refactoring|rebuilding|breaking|re-?architecting))"
+        r"\b.*?" + _NEGATION_STOP_LOOKAHEAD,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:jangan|dilarang|hindari|tidak\s+perlu|tidak\s+boleh|"
+        r"bukan\s+(?:sekadar|sekedar|hanya|cuma|perbaikan|untuk|tugas|masalah)|"
+        r"tanpa\s+(?:mengubah|mengganti|merubah|menyentuh|merombak|memodifikasi|menghapus))"
+        r"\b.*?" + _NEGATION_STOP_LOOKAHEAD,
+        re.IGNORECASE,
+    ),
+)
+
+
+def strip_negated_clauses(text: str) -> tuple[str, int]:
+    """Remove prohibition/negation clauses (e.g. 'Jangan ubah auth', 'Do NOT modify schema',
+    'bukan sekadar kosmetik') while preserving affirmative constraints like 'tanpa downtime'."""
+    stripped = text
+    count = 0
+    for pat in _NEGATED_CLAUSE_PATTERNS:
+        stripped, n = pat.subn(" ", stripped)
+        count += n
+    return stripped, count
 
 
 def strip_paths_and_code_tokens(text: str) -> str:
@@ -831,7 +926,8 @@ def classify_effort(
     low_patterns = DEFAULT_LOW_PATTERNS + list(signals_cfg.get("low", []))
     mech_patterns = DEFAULT_MECHANICAL_PATTERNS + list(signals_cfg.get("mechanical", []))
 
-    sanitized = strip_paths_and_code_tokens(prompt_text).lower()
+    sanitized_raw = strip_paths_and_code_tokens(prompt_text).lower()
+    sanitized, negated_stripped = strip_negated_clauses(sanitized_raw)
 
     high_hits = [pat for pat in high_patterns if re.search(pat, sanitized)]
     med_hits = [pat for pat in med_patterns if re.search(pat, sanitized)]
@@ -842,6 +938,7 @@ def classify_effort(
     reason = "lightweight default workload"
     mixed_warning = False
     mechanical_low = False
+    ambiguous = False
 
     if role == "reviewer-visual":
         if high_hits or re.search(r"\bdisputed p0\b|\bfull masterplan\b", sanitized):
@@ -877,10 +974,21 @@ def classify_effort(
             reason = f"mandatory low effort for mechanical/zero-taste edit ({', '.join(mech_hits[:4])})"
             if not escalated_from:
                 mechanical_low = True
-        else:
+        elif low_hits:
             effort = "low"
-            if low_hits:
-                reason = f"visual/cosmetic/micro-fix signals ({', '.join(low_hits[:4])})"
+            reason = f"visual/cosmetic/micro-fix signals ({', '.join(low_hits[:4])})"
+        else:
+            meaningful_words = re.findall(r"[a-z0-9]{3,}", sanitized)
+            ambiguous = True
+            if len(meaningful_words) >= 5:
+                effort = "medium"
+                reason = (
+                    "ambiguous/unrecognized non-trivial brief (zero low/mechanical signals; "
+                    "defaulting safely to medium — pass --effort low if genuinely trivial)"
+                )
+            else:
+                effort = "low"
+                reason = "short unrecognized brief (ambiguous; defaulting to low)"
 
     effort_range = resolve_effort_range(role=role, profile=prof, engine=engine)
     if mechanical_low:
@@ -901,8 +1009,10 @@ def classify_effort(
             "medium": len(med_hits),
             "low": len(low_hits),
             "mechanical": len(mech_hits),
+            "negated_clauses": negated_stripped,
         },
         mechanical_low=mechanical_low,
+        ambiguous=ambiguous,
     )
 
 
@@ -1756,6 +1866,248 @@ def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def _coerce_bytes(data: bytes | str | None) -> bytes:
+    if data is None:
+        return b""
+    if isinstance(data, bytes):
+        return data
+    return str(data).encode("utf-8", errors="replace")
+
+
+def _run_cli_subprocess(
+    cmd: list[str],
+    *,
+    input_bytes: bytes,
+    cwd: str | pathlib.Path,
+    timeout_sec: int,
+    grace_sec: int = DEFAULT_TIMEOUT_GRACE_SEC,
+) -> tuple[int, bytes, bool]:
+    """Run an external agent CLI with optional graceful timeout + partial log preservation.
+
+    Uses graceful `terminate()` -> wait `grace_sec` -> `kill()` fallback for real subprocesses
+    so a Builder mid-save has a chance to flush before termination, while remaining compatible
+    with unit tests that mock `orchestrator.subprocess.run`.
+    Returns `(raw_rc, stdout_bytes, timed_out)`.
+    """
+    use_timeout = bool(timeout_sec and timeout_sec > 0)
+    if use_timeout and subprocess.run is _REAL_SUBPROCESS_RUN:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            out, _ = proc.communicate(input=input_bytes, timeout=timeout_sec)
+            return int(proc.returncode or 0), _coerce_bytes(out), False
+        except subprocess.TimeoutExpired as exc:
+            chunks = [_coerce_bytes(exc.output)]
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            wait_g = max(1, min(int(grace_sec or DEFAULT_TIMEOUT_GRACE_SEC), int(timeout_sec)))
+            try:
+                out_tail, _ = proc.communicate(timeout=wait_g)
+                chunks.append(_coerce_bytes(out_tail))
+            except subprocess.TimeoutExpired as exc2:
+                chunks.append(_coerce_bytes(exc2.output))
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    out_kill, _ = proc.communicate(timeout=5)
+                    chunks.append(_coerce_bytes(out_kill))
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return 124, b"".join(chunks), True
+
+    run_kwargs: dict[str, Any] = {
+        "input": input_bytes,
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "check": False,
+    }
+    if use_timeout:
+        run_kwargs["timeout"] = timeout_sec
+    try:
+        res = subprocess.run(cmd, **run_kwargs)
+        return int(res.returncode), _coerce_bytes(res.stdout), False
+    except subprocess.TimeoutExpired as exc:
+        return 124, _coerce_bytes(exc.output), True
+
+
+def record_workflow_state(state_path: pathlib.Path, summary: dict[str, Any]) -> dict[str, Any]:
+    """Atomically persist minimal per-stage workflow checkpoint state for crash/session recovery."""
+    state_path = pathlib.Path(state_path)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state: dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except (OSError, json.JSONDecodeError):
+            state = {}
+
+    now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+    role = str(summary.get("role") or "unknown")
+    status = str(summary.get("status") or ("completed" if not summary.get("is_error") else "failed"))
+    art = summary.get("artifact_identity") if isinstance(summary.get("artifact_identity"), dict) else {}
+
+    stage_entry = {
+        "run_id": summary.get("run_id"),
+        "run_name": summary.get("run_name"),
+        "role": role,
+        "engine": summary.get("engine"),
+        "model": summary.get("model"),
+        "effort": summary.get("effort"),
+        "status": status,
+        "rc": summary.get("rc"),
+        "raw_rc": summary.get("raw_rc"),
+        "is_error": bool(summary.get("is_error", False)),
+        "error_kind": summary.get("error_kind"),
+        "retry_hint": summary.get("retry_hint"),
+        "timed_out": bool(summary.get("timed_out", False)),
+        "verdict_valid": summary.get("verdict_valid"),
+        "review_acceptance": summary.get("review_acceptance"),
+        "verdict_sha256": summary.get("verdict_sha256"),
+        "full_md": summary.get("full_md"),
+        "final_md": summary.get("final_md"),
+        "meta_json": summary.get("meta_json"),
+        "artifact_identity": art,
+        "updated_at_utc": now_utc,
+    }
+
+    stages = dict(state.get("stages") or {})
+    stages[role] = stage_entry
+
+    history = list(state.get("history") or [])
+    history.append(
+        {
+            "timestamp_utc": now_utc,
+            "run_id": summary.get("run_id"),
+            "role": role,
+            "engine": summary.get("engine"),
+            "status": status,
+            "rc": summary.get("rc"),
+            "error_kind": summary.get("error_kind"),
+            "git_head": art.get("git_head"),
+            "verdict_valid": summary.get("verdict_valid"),
+        }
+    )
+    history = history[-50:]
+
+    blocked = (
+        None
+        if status == "completed"
+        else {
+            "role": role,
+            "run_id": summary.get("run_id"),
+            "status": status,
+            "error_kind": summary.get("error_kind"),
+            "retry_hint": summary.get("retry_hint"),
+            "rc": summary.get("rc"),
+            "recorded_at_utc": now_utc,
+        }
+    )
+
+    new_state = {
+        "schema_version": 1,
+        "updated_at_utc": now_utc,
+        "workdir": art.get("workdir") or state.get("workdir"),
+        "git_root": art.get("git_root") or state.get("git_root"),
+        "last_run": stage_entry,
+        "blocked": blocked,
+        "stages": stages,
+        "history": history,
+    }
+
+    tmp_path = state_path.with_name(f".{state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp_path.write_text(json.dumps(new_state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, state_path)
+    return new_state
+
+
+def inspect_workflow_state(
+    state_path: pathlib.Path,
+    *,
+    workdir: str | pathlib.Path | None = None,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read persistent workflow state and check whether recorded Reviewer verdicts match current disk state."""
+    sp = pathlib.Path(state_path)
+    if not sp.exists():
+        return {
+            "exists": False,
+            "state_file": str(sp),
+            "blocked": None,
+            "stages": {},
+            "artifact_drift_detected": False,
+            "verdict_matches_current_artifact": None,
+            "recommended_next_action": "start_builder",
+        }
+    state = json.loads(sp.read_text(encoding="utf-8"))
+    target_wd = workdir or state.get("workdir")
+    current_art = capture_artifact_identity(target_wd, profile) if target_wd else None
+
+    stages = state.get("stages") or {}
+    reviewer_checks: dict[str, dict[str, Any]] = {}
+    any_valid_reviewer = False
+    any_drift = False
+    for rkey in ("reviewer-visual", "reviewer-binary"):
+        st = stages.get(rkey)
+        if not isinstance(st, dict):
+            continue
+        rec_art = st.get("artifact_identity") or {}
+        valid = bool(st.get("verdict_valid"))
+        matches: bool | None = None
+        if valid and current_art is not None:
+            any_valid_reviewer = True
+            head_same = rec_art.get("git_head") == current_art.get("git_head")
+            dirty_same = rec_art.get("git_dirty") == current_art.get("git_dirty")
+            hashes_same = (rec_art.get("watched_hashes") or {}) == (current_art.get("watched_hashes") or {})
+            matches = bool(head_same and dirty_same and hashes_same)
+            if not matches:
+                any_drift = True
+        reviewer_checks[rkey] = {
+            "run_id": st.get("run_id"),
+            "status": st.get("status"),
+            "verdict_valid": valid,
+            "matches_current_artifact": matches,
+            "recorded_git_head": rec_art.get("git_head"),
+        }
+
+    blocked = state.get("blocked")
+    if blocked:
+        next_action = f"resolve_blocker:{blocked.get('error_kind') or blocked.get('status')}"
+    elif any_drift:
+        next_action = "re_review_artifact_drifted"
+    elif any_valid_reviewer:
+        next_action = "inspect_valid_verdict"
+    elif "builder" in stages and stages["builder"].get("status") == "completed":
+        next_action = "run_reviewer"
+    else:
+        next_action = "start_builder"
+
+    return {
+        "exists": True,
+        "state_file": str(sp),
+        "updated_at_utc": state.get("updated_at_utc"),
+        "last_run": state.get("last_run"),
+        "blocked": blocked,
+        "stages": stages,
+        "reviewer_freshness": reviewer_checks,
+        "current_artifact_identity": current_art,
+        "artifact_drift_detected": any_drift,
+        "verdict_matches_current_artifact": (None if not any_valid_reviewer else (not any_drift)),
+        "recommended_next_action": next_action,
+    }
+
+
 def _cmd_builder(args: argparse.Namespace) -> int:
     prof, prof_source, prof_base_dir = resolve_profile(args.profile, args.workdir)
     bcfg, active_mode = merge_builder_mode(prof.get("builder", {}), getattr(args, "mode", None))
@@ -1768,6 +2120,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         raise ValueError(f"Unsupported builder engine: {engine} (expected one of {SUPPORTED_ENGINES})")
     active_range = resolve_effort_range(role="builder", profile=effective_prof, engine=engine)
     mechanical_low = False
+    ambiguous_effort = False
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
@@ -1780,7 +2133,13 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             profile=effective_prof,
             engine=engine,
         )
-        effort, reason, mixed, mechanical_low = dec.effort, dec.reason, dec.mixed_warning, dec.mechanical_low
+        effort, reason, mixed, mechanical_low, ambiguous_effort = (
+            dec.effort,
+            dec.reason,
+            dec.mixed_warning,
+            dec.mechanical_low,
+            dec.ambiguous,
+        )
     else:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         base_effort = tier_map[args.tier]
@@ -1803,6 +2162,17 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             "Consider splitting into 2 shorter sessions to avoid quadratic O(N^2) context growth.",
             file=sys.stderr,
         )
+    if ambiguous_effort:
+        print(
+            f"WARNING: AMBIGUOUS_EFFORT_SIGNAL — no known workload signals matched; using safe fallback effort={effort}. "
+            "Pass --effort low|medium|high if you know the exact complexity.",
+            file=sys.stderr,
+        )
+
+    timeout_raw = getattr(args, "timeout", None)
+    timeout_sec = int(bcfg.get("timeout_sec", DEFAULT_BUILDER_TIMEOUT_SEC)) if timeout_raw is None else int(timeout_raw)
+    timeout_grace = int(getattr(args, "timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC) or DEFAULT_TIMEOUT_GRACE_SEC)
+    state_file = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
 
     mcp_cfg = args.mcp_config or bcfg.get("mcp_config")
     if mcp_cfg and not pathlib.Path(mcp_cfg).is_absolute():
@@ -1939,6 +2309,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "run_artifacts_dir": str(run_artifacts_dir),
         "lock_enabled": use_lock,
         "lock_path": str(ws_lock.lock_path),
+        "timeout_sec": timeout_sec,
+        "state_file": str(state_file) if state_file else None,
         "profile_source": prof_source,
         "model": model,
         "tier": args.tier,
@@ -1946,6 +2318,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
         "mechanical_low": mechanical_low,
+        "ambiguous_effort": ambiguous_effort,
         "mixed_warning": mixed,
         **plan_extra,
         "command": cmd,
@@ -1975,6 +2348,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             print(str(exc), file=sys.stderr)
             if args.ledger:
                 append_ledger(pathlib.Path(args.ledger), lock_summary)
+            if state_file:
+                record_workflow_state(state_file, lock_summary)
             print(json.dumps(lock_summary, indent=2))
             return 3
 
@@ -1989,22 +2364,20 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 pass
 
         t0 = time.monotonic()
-        proc = subprocess.run(
+        raw_rc, proc_stdout, timed_out = _run_cli_subprocess(
             cmd,
-            input=stdin_text.encode("utf-8"),
+            input_bytes=stdin_text.encode("utf-8"),
             cwd=args.workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
+            timeout_sec=timeout_sec,
+            grace_sec=timeout_grace,
         )
         dur = round(time.monotonic() - t0, 1)
-        raw_rc = int(proc.returncode)
         final_text = ""
 
         if engine == "claude":
-            stream_log.write_bytes(proc.stdout)
-            run_stream_log.write_bytes(proc.stdout)
-            parsed = parse_claude_stream(proc.stdout)
+            stream_log.write_bytes(proc_stdout)
+            run_stream_log.write_bytes(proc_stdout)
+            parsed = parse_claude_stream(proc_stdout)
             res = parsed["result"]
             final_text = str(res.get("result") or "")
             parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
@@ -2021,14 +2394,14 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "tool_calls": parsed["tool_calls"],
                 "save_calls": parsed["save_calls"],
                 "cost_usd": res.get("cost_usd"),
-                "is_error": parsed_err or (raw_rc != 0),
+                "is_error": parsed_err or (raw_rc != 0) or timed_out,
                 "slash_commands_loaded": parsed["init"].get("slash_commands"),
                 "skills_loaded": parsed["init"].get("skills"),
             }
         elif engine == "codex":
-            raw_log.write_bytes(proc.stdout)
-            run_raw_log.write_bytes(proc.stdout)
-            parsed = parse_codex_log(proc.stdout, run_out_md, run_failed=(raw_rc != 0))
+            raw_log.write_bytes(proc_stdout)
+            run_raw_log.write_bytes(proc_stdout)
+            parsed = parse_codex_log(proc_stdout, run_out_md, run_failed=(raw_rc != 0 or timed_out))
             final_text = str(parsed.get("final_text") or "")
             summary = {
                 "role": "builder",
@@ -2043,12 +2416,12 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "stop_hooks": parsed["stop_hooks"],
                 "mcp_calls": parsed["mcp_calls"],
                 "ephemeral": plan_extra["ephemeral"],
-                "is_error": (raw_rc != 0) or bool(parsed.get("is_error", False)),
+                "is_error": (raw_rc != 0) or timed_out or bool(parsed.get("is_error", False)),
             }
         elif engine == "agy":
-            stream_log.write_bytes(proc.stdout)
-            run_stream_log.write_bytes(proc.stdout)
-            parsed = parse_agy_stream(proc.stdout)
+            stream_log.write_bytes(proc_stdout)
+            run_stream_log.write_bytes(proc_stdout)
+            parsed = parse_agy_stream(proc_stdout)
             res = parsed["result"]
             final_text = str(res.get("result") or "")
             parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
@@ -2067,12 +2440,12 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "tokens": parsed["tokens"],
                 "usage": parsed["usage"],
                 "agy_status": res.get("status"),
-                "is_error": parsed_err or (raw_rc != 0),
+                "is_error": parsed_err or (raw_rc != 0) or timed_out,
             }
         else:  # omp
-            stream_log.write_bytes(proc.stdout)
-            run_stream_log.write_bytes(proc.stdout)
-            parsed = parse_omp_stream(proc.stdout)
+            stream_log.write_bytes(proc_stdout)
+            run_stream_log.write_bytes(proc_stdout)
+            parsed = parse_omp_stream(proc_stdout)
             res = parsed["result"]
             final_text = str(res.get("result") or "")
             parsed_err = bool(res.get("is_error", False)) or (
@@ -2097,20 +2470,27 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "ephemeral": plan_extra["ephemeral"],
                 "stop_reason": res.get("stop_reason"),
                 "error": res.get("error"),
-                "is_error": parsed_err or (raw_rc != 0),
+                "is_error": parsed_err or (raw_rc != 0) or timed_out,
             }
 
-        if raw_rc != 0 or summary.get("is_error") or not final_text.strip():
-            err_info = detect_quota_error(proc.stdout) or detect_content_filter_error(proc.stdout)
+        summary["timed_out"] = timed_out
+        summary["timeout_sec"] = timeout_sec
+        if timed_out:
+            summary["is_error"] = True
+            summary["error_kind"] = "timeout"
+        elif raw_rc != 0 or summary.get("is_error") or not final_text.strip():
+            err_info = detect_quota_error(proc_stdout) or detect_content_filter_error(proc_stdout)
             if err_info:
                 summary.update(err_info)
                 summary["is_error"] = True
 
         is_error = bool(summary.get("is_error", False))
-        effective_rc = (raw_rc if raw_rc != 0 else 1) if is_error else 0
+        effective_rc = 124 if timed_out else ((raw_rc if raw_rc != 0 else 1) if is_error else 0)
         error_kind = summary.get("error_kind")
         if is_error:
-            if error_kind == "quota_exceeded":
+            if timed_out:
+                status = "timed_out"
+            elif error_kind == "quota_exceeded":
                 status = "blocked_quota"
             elif error_kind == "content_filter":
                 status = "blocked_content_filter"
@@ -2151,6 +2531,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
 
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
+    if state_file:
+        record_workflow_state(state_file, summary)
     print(json.dumps(summary, indent=2))
     return effective_rc
 
@@ -2248,6 +2630,10 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     agy_settings_file = run_artifacts_dir / f"{args.run_name}_agy_readonly.settings.json"
     ws_lock = WorkspaceLock(args.workdir, role=role_key, engine=engine, run_id=run_id)
     use_lock = not bool(getattr(args, "no_lock", False))
+    timeout_raw = getattr(args, "timeout", None)
+    timeout_sec = int(rcfg.get("timeout_sec", DEFAULT_REVIEWER_TIMEOUT_SEC)) if timeout_raw is None else int(timeout_raw)
+    timeout_grace = int(getattr(args, "timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC) or DEFAULT_TIMEOUT_GRACE_SEC)
+    state_file = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
     omp_allow_bash = bool(getattr(args, "omp_allow_reviewer_bash", False) or rcfg.get("omp_allow_bash", False))
     isolation_info = get_reviewer_isolation_info(engine, args.pass_kind, omp_allow_bash=omp_allow_bash)
 
@@ -2341,6 +2727,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         "run_artifacts_dir": str(run_artifacts_dir),
         "lock_enabled": use_lock,
         "lock_path": str(ws_lock.lock_path),
+        "timeout_sec": timeout_sec,
+        "state_file": str(state_file) if state_file else None,
         "isolation_guarantee": isolation_info,
         "profile_source": prof_source,
         "model": model,
@@ -2378,31 +2766,29 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "pass --allow-extra-pass ONLY after explicit user approval."
         )
         print(block_msg, file=sys.stderr)
-        print(
-            json.dumps(
-                {
-                    "role": role_key,
-                    "engine": engine,
-                    "run_id": run_id,
-                    "run_name": args.run_name,
-                    "scope": effective_scope,
-                    "status": "blocked_budget",
-                    "rc": 2,
-                    "raw_rc": None,
-                    "is_error": True,
-                    "verdict_valid": False,
-                    "review_acceptance": "invalid_run",
-                    "error_kind": budget_block_kind,
-                    "prior_role_passes": ledger_stats["role_passes"],
-                    "max_passes": max_passes,
-                    "prior_reviewer_tokens": ledger_stats["reviewer_tokens"],
-                    "max_ledger_tokens": max_ledger_tokens,
-                    "ledger": str(ledger_path) if ledger_path else None,
-                    "message": block_msg,
-                },
-                indent=2,
-            )
-        )
+        budget_summary = {
+            "role": role_key,
+            "engine": engine,
+            "run_id": run_id,
+            "run_name": args.run_name,
+            "scope": effective_scope,
+            "status": "blocked_budget",
+            "rc": 2,
+            "raw_rc": None,
+            "is_error": True,
+            "verdict_valid": False,
+            "review_acceptance": "invalid_run",
+            "error_kind": budget_block_kind,
+            "prior_role_passes": ledger_stats["role_passes"],
+            "max_passes": max_passes,
+            "prior_reviewer_tokens": ledger_stats["reviewer_tokens"],
+            "max_ledger_tokens": max_ledger_tokens,
+            "ledger": str(ledger_path) if ledger_path else None,
+            "message": block_msg,
+        }
+        if state_file:
+            record_workflow_state(state_file, budget_summary)
+        print(json.dumps(budget_summary, indent=2))
         return 2
 
     if use_lock:
@@ -2429,6 +2815,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             print(str(exc), file=sys.stderr)
             if args.ledger:
                 append_ledger(pathlib.Path(args.ledger), lock_summary)
+            if state_file:
+                record_workflow_state(state_file, lock_summary)
             print(json.dumps(lock_summary, indent=2))
             return 3
 
@@ -2446,6 +2834,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         exclude_mutation_paths = [out_dir, run_artifacts_dir]
         if ledger_path is not None:
             exclude_mutation_paths.append(ledger_path)
+        if state_file is not None:
+            exclude_mutation_paths.append(state_file)
         ws_before = _capture_workspace_fingerprint(args.workdir, exclude_mutation_paths)
 
         if effective_scope == "delta":
@@ -2506,24 +2896,22 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             stdin_text = "\n\n".join(parts)
 
         t0 = time.monotonic()
-        proc = subprocess.run(
+        raw_rc, proc_stdout, timed_out = _run_cli_subprocess(
             cmd,
-            input=stdin_text.encode("utf-8"),
+            input_bytes=stdin_text.encode("utf-8"),
             cwd=args.workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
+            timeout_sec=timeout_sec,
+            grace_sec=timeout_grace,
         )
         dur = round(time.monotonic() - t0, 1)
-        raw_rc = int(proc.returncode)
         ws_after = _capture_workspace_fingerprint(args.workdir, exclude_mutation_paths)
         reviewer_mutated_files = _diff_workspace_fingerprints(ws_before, ws_after)
 
         final_text = ""
         if engine == "codex":
-            raw_log.write_bytes(proc.stdout)
-            run_raw_log.write_bytes(proc.stdout)
-            parsed = parse_codex_log(proc.stdout, run_out_md, run_failed=(raw_rc != 0))
+            raw_log.write_bytes(proc_stdout)
+            run_raw_log.write_bytes(proc_stdout)
+            parsed = parse_codex_log(proc_stdout, run_out_md, run_failed=(raw_rc != 0 or timed_out))
             final_text = str(parsed.get("final_text") or "")
             summary = {
                 "role": role_key,
@@ -2538,12 +2926,12 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "stop_hooks": parsed["stop_hooks"],
                 "mcp_calls": parsed["mcp_calls"],
                 "ephemeral": ephemeral,
-                "is_error": (raw_rc != 0) or bool(parsed.get("is_error", False)),
+                "is_error": (raw_rc != 0) or timed_out or bool(parsed.get("is_error", False)),
             }
         elif engine == "claude":
-            stream_log.write_bytes(proc.stdout)
-            run_stream_log.write_bytes(proc.stdout)
-            parsed = parse_claude_stream(proc.stdout)
+            stream_log.write_bytes(proc_stdout)
+            run_stream_log.write_bytes(proc_stdout)
+            parsed = parse_claude_stream(proc_stdout)
             res = parsed["result"]
             final_text = str(res.get("result") or "")
             parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
@@ -2559,15 +2947,15 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "turns": res.get("turns"),
                 "tool_calls": parsed["tool_calls"],
                 "cost_usd": res.get("cost_usd"),
-                "is_error": parsed_err or (raw_rc != 0),
+                "is_error": parsed_err or (raw_rc != 0) or timed_out,
                 "ephemeral": ephemeral,
                 "slash_commands_loaded": parsed["init"].get("slash_commands"),
                 "skills_loaded": parsed["init"].get("skills"),
             }
         elif engine == "agy":
-            stream_log.write_bytes(proc.stdout)
-            run_stream_log.write_bytes(proc.stdout)
-            parsed = parse_agy_stream(proc.stdout)
+            stream_log.write_bytes(proc_stdout)
+            run_stream_log.write_bytes(proc_stdout)
+            parsed = parse_agy_stream(proc_stdout)
             res = parsed["result"]
             final_text = str(res.get("result") or "")
             parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
@@ -2585,12 +2973,12 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "tokens": parsed["tokens"],
                 "usage": parsed["usage"],
                 "agy_status": res.get("status"),
-                "is_error": parsed_err or (raw_rc != 0),
+                "is_error": parsed_err or (raw_rc != 0) or timed_out,
             }
         else:  # omp
-            stream_log.write_bytes(proc.stdout)
-            run_stream_log.write_bytes(proc.stdout)
-            parsed = parse_omp_stream(proc.stdout)
+            stream_log.write_bytes(proc_stdout)
+            run_stream_log.write_bytes(proc_stdout)
+            parsed = parse_omp_stream(proc_stdout)
             res = parsed["result"]
             final_text = str(res.get("result") or "")
             parsed_err = bool(res.get("is_error", False)) or (
@@ -2613,21 +3001,27 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "ephemeral": ephemeral,
                 "stop_reason": res.get("stop_reason"),
                 "error": res.get("error"),
-                "is_error": parsed_err or (raw_rc != 0),
+                "is_error": parsed_err or (raw_rc != 0) or timed_out,
             }
 
         summary["scope"] = effective_scope
-        if raw_rc != 0 or summary.get("is_error") or not final_text.strip():
-            err_info = detect_quota_error(proc.stdout) or detect_content_filter_error(proc.stdout)
+        summary["timed_out"] = timed_out
+        summary["timeout_sec"] = timeout_sec
+        if timed_out:
+            summary["is_error"] = True
+            summary["error_kind"] = "timeout"
+        elif raw_rc != 0 or summary.get("is_error") or not final_text.strip():
+            err_info = detect_quota_error(proc_stdout) or detect_content_filter_error(proc_stdout)
             if err_info:
                 summary.update(err_info)
                 summary["is_error"] = True
 
-        if not final_text.strip() and not summary.get("is_error"):
-            summary["is_error"] = True
-            summary.setdefault("error_kind", "empty_reviewer_output")
-        elif not final_text.strip() and not summary.get("error_kind"):
-            summary["error_kind"] = "empty_reviewer_output"
+        if not timed_out:
+            if not final_text.strip() and not summary.get("is_error"):
+                summary["is_error"] = True
+                summary.setdefault("error_kind", "empty_reviewer_output")
+            elif not final_text.strip() and not summary.get("error_kind"):
+                summary["error_kind"] = "empty_reviewer_output"
 
         if reviewer_mutated_files:
             summary["reviewer_mutated_workspace"] = True
@@ -2638,10 +3032,12 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             summary["reviewer_mutated_workspace"] = False
 
         is_error = bool(summary.get("is_error", False))
-        effective_rc = (raw_rc if raw_rc != 0 else 1) if is_error else 0
+        effective_rc = 124 if (timed_out and not reviewer_mutated_files) else ((raw_rc if raw_rc != 0 else 1) if is_error else 0)
         error_kind = summary.get("error_kind")
         if is_error:
-            if error_kind == "quota_exceeded":
+            if timed_out and not reviewer_mutated_files:
+                status = "timed_out"
+            elif error_kind == "quota_exceeded":
                 status = "blocked_quota"
             elif error_kind == "content_filter":
                 status = "blocked_content_filter"
@@ -2691,6 +3087,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
 
     if args.ledger:
         append_ledger(pathlib.Path(args.ledger), summary)
+    if state_file:
+        record_workflow_state(state_file, summary)
     print(json.dumps(summary, indent=2))
     return effective_rc
 
@@ -2737,6 +3135,21 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_ledger(args: argparse.Namespace) -> int:
     print(json.dumps(summarize_ledger(pathlib.Path(args.ledger)), indent=2))
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    prof, _, _ = resolve_profile(args.profile, args.workdir) if args.workdir else ({}, "core-defaults", None)
+    rep = inspect_workflow_state(
+        pathlib.Path(args.state_file),
+        workdir=args.workdir or None,
+        profile=prof,
+    )
+    print(json.dumps(rep, indent=2))
+    if not rep["exists"]:
+        return 1
+    if rep.get("blocked") or rep.get("artifact_drift_detected"):
+        return 2
     return 0
 
 
@@ -2824,6 +3237,9 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--run-name", default="builder")
     pb.add_argument("--run-id", default="", help="Optional unique run identifier (auto-generated UTC+hex if omitted)")
     pb.add_argument("--no-lock", action="store_true", help="Disable runtime workspace lock (not recommended; single-writer lock is enabled by default)")
+    pb.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds (default: profile builder.timeout_sec or 1800; 0 disables)")
+    pb.add_argument("--timeout-grace", type=int, default=DEFAULT_TIMEOUT_GRACE_SEC, help="Grace window in seconds between terminate() and kill() on timeout")
+    pb.add_argument("--state-file", default=None, help="Optional persistent workflow state JSON path for checkpoint/recovery tracking")
     pb.add_argument("--ledger", default=None)
     pb.add_argument("--dry-run", action="store_true")
     pb.set_defaults(func=_cmd_builder)
@@ -2872,6 +3288,9 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--run-name", default="reviewer")
     pr.add_argument("--run-id", default="", help="Optional unique run identifier (auto-generated UTC+hex if omitted)")
     pr.add_argument("--no-lock", action="store_true", help="Disable runtime workspace lock (enabled by default to prevent reading mid-write artifacts)")
+    pr.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds (default: profile reviewer.timeout_sec or 900; 0 disables)")
+    pr.add_argument("--timeout-grace", type=int, default=DEFAULT_TIMEOUT_GRACE_SEC, help="Grace window in seconds between terminate() and kill() on timeout")
+    pr.add_argument("--state-file", default=None, help="Optional persistent workflow state JSON path for checkpoint/recovery tracking")
     pr.add_argument("--ledger", default=None)
     pr.add_argument("--dry-run", action="store_true")
     pr.set_defaults(func=_cmd_reviewer)
@@ -2888,6 +3307,12 @@ def main(argv: list[str] | None = None) -> int:
     pl = sub.add_parser("ledger", help="Summarize JSONL cost/token telemetry ledger")
     pl.add_argument("--ledger", required=True)
     pl.set_defaults(func=_cmd_ledger)
+
+    pst = sub.add_parser("status", help="Inspect persistent workflow state JSON and verify reviewer artifact freshness")
+    pst.add_argument("--state-file", required=True, help="Path to persistent workflow state JSON written by --state-file")
+    pst.add_argument("--workdir", default="", help="Optional repository/workspace path to check current artifact drift against recorded verdicts")
+    pst.add_argument("--profile", default=None, help="Optional profile.json path for watched_hashes drift checks")
+    pst.set_defaults(func=_cmd_status)
 
     pdg = sub.add_parser(
         "diff-guard",

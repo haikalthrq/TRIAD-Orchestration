@@ -2818,6 +2818,244 @@ class TestP1AuditReliabilityDiffGuardAndLocks(unittest.TestCase):
             self.assertFalse(rec["verdict_valid"])
 
 
+class TestP2ClassifierTimeoutAndWorkflowState(unittest.TestCase):
+    def _git(self, cwd: pathlib.Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(cwd), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _init_repo(self, repo: pathlib.Path) -> None:
+        self._git(repo, "init")
+        self._git(repo, "config", "user.email", "ci@example.com")
+        self._git(repo, "config", "user.name", "CI")
+
+    def test_bilingual_id_en_negation_and_ambiguous_classifier(self) -> None:
+        # 1. Exact Indonesian high-risk examples from Issue #8 audit
+        d_mig = orchestrator.classify_effort(
+            "Ubah skema basis data dan migrasikan seluruh data pengguna tanpa downtime.",
+            role="builder",
+        )
+        self.assertEqual(d_mig.effort, "high", f"Expected high for ID zero-downtime migration, got {d_mig}")
+        self.assertFalse(d_mig.ambiguous)
+
+        d_redesign = orchestrator.classify_effort(
+            "Rancang ulang seluruh jaringan rel dan jembatan peta 3D.",
+            role="builder",
+        )
+        self.assertEqual(d_redesign.effort, "high", f"Expected high for ID full redesign, got {d_redesign}")
+
+        # Control: Indonesian typo stays low
+        d_typo = orchestrator.classify_effort("Perbaiki typo di README.", role="builder")
+        self.assertEqual(d_typo.effort, "low")
+        self.assertFalse(d_typo.ambiguous)
+
+        # Indonesian medium engineering & mechanical low
+        d_id_med = orchestrator.classify_effort(
+            "Refaktor sistem autentikasi dan sinkronisasi antrean transaksi.",
+            role="builder",
+        )
+        self.assertEqual(d_id_med.effort, "medium")
+
+        d_id_mech = orchestrator.classify_effort(
+            "Ganti nama file helper lama dan hapus kode tidak terpakai.",
+            role="builder",
+            profile={"builder": {"effort_range": ["medium", "high"]}},
+        )
+        self.assertEqual(d_id_mech.effort, "low")
+        self.assertTrue(d_id_mech.mechanical_low)
+
+        # 2. Prohibition / negation clauses in Hard Boundaries must NOT trigger false medium/high
+        d_neg_id = orchestrator.classify_effort(
+            "Perbaiki warna dan jarak tombol saja. Jangan ubah auth, schema, atau concurrency.",
+            role="builder",
+        )
+        self.assertEqual(d_neg_id.effort, "low", f"Negated ID boundary caused false escalation: {d_neg_id}")
+        self.assertGreaterEqual(d_neg_id.signals["negated_clauses"], 1)
+
+        d_neg_en = orchestrator.classify_effort(
+            "Micro-fix button copy without modifying database migration or auth. Do NOT refactor concurrency.",
+            role="builder",
+        )
+        self.assertEqual(d_neg_en.effort, "low", f"Negated EN boundary caused false escalation: {d_neg_en}")
+        self.assertGreaterEqual(d_neg_en.signals["negated_clauses"], 2)
+
+        d_neg_comma = orchestrator.classify_effort(
+            "Jangan ubah auth, cukup perbaiki warna tombol.",
+            role="builder",
+        )
+        self.assertEqual(d_neg_comma.effort, "low")
+
+        # Negated cosmetic followed by affirmative heavy engineering MUST stay high
+        d_neg_flip = orchestrator.classify_effort(
+            "Ini bukan sekadar perbaikan kosmetik, rombak sistem autentikasi.",
+            role="builder",
+        )
+        self.assertEqual(d_neg_flip.effort, "high", f"Expected high after negated cosmetic + rombak: {d_neg_flip}")
+
+        # 3. Ambiguous unrecognized non-trivial brief defaults safely to medium (never silently low)
+        d_ambig_en = orchestrator.classify_effort(
+            "Handle settlement reconciliation across partner accounts cleanly.",
+            role="builder",
+        )
+        self.assertEqual(d_ambig_en.effort, "medium")
+        self.assertTrue(d_ambig_en.ambiguous)
+
+        d_ambig_id = orchestrator.classify_effort(
+            "Ini bukan sekadar perbaikan kosmetik atau typo; tangani penyelesaian pembayaran lintas rekening mitra.",
+            role="builder",
+        )
+        self.assertEqual(d_ambig_id.effort, "medium")
+        self.assertTrue(d_ambig_id.ambiguous)
+
+    def test_stage_timeout_graceful_shutdown_partial_logs_and_lock_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Real live subprocess timeout captures partial output and exits 124
+            raw_rc, out_bytes, timed_out = orchestrator._run_cli_subprocess(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys, time; print('partial_before_timeout', flush=True); time.sleep(30)",
+                ],
+                input_bytes=b"",
+                cwd=root,
+                timeout_sec=1,
+                grace_sec=1,
+            )
+            self.assertTrue(timed_out)
+            self.assertEqual(raw_rc, 124)
+            self.assertIn(b"partial_before_timeout", out_bytes)
+
+            # 2. End-to-end builder & reviewer timeout records status=timed_out, rc=124, saves partial log, releases lock
+            prompt = root / "prompt.md"
+            prompt.write_text("Micro-fix typo in README.", encoding="utf-8")
+            prof = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+            lock_dir = root / "locks"
+            state_file = root / "workflow_state.json"
+
+            partial_claude = (
+                json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-6", "tools": ["Read"], "slash_commands": [], "skills": [], "mcp_servers": []})
+                + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {}}]}})
+                + "\n"
+            ).encode("utf-8")
+
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False):
+                # Builder timeout
+                ledger_b = root / "b_timeout.jsonl"
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="claude"), mock.patch.object(
+                    orchestrator.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["claude"], timeout=5, output=partial_claude),
+                ):
+                    rc_b = orchestrator.main([
+                        "builder", "--engine", "claude", "--effort", "low", "--timeout", "5",
+                        "--prompt", str(prompt), "--out-dir", str(root / "out_b"), "--workdir", str(root),
+                        "--profile", prof, "--ledger", str(ledger_b), "--state-file", str(state_file),
+                        "--run-name", "b_hang",
+                    ])
+                self.assertEqual(rc_b, 124)
+                rec_b = json.loads(ledger_b.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_b["status"], "timed_out")
+                self.assertTrue(rec_b["timed_out"])
+                self.assertEqual(rec_b["error_kind"], "timeout")
+                self.assertEqual(rec_b["tool_calls"], 1)
+                self.assertFalse((root / "out_b" / "b_hang_final.md").exists())
+                self.assertIn("tool_use", (root / "out_b" / "b_hang_stream.log").read_text(encoding="utf-8"))
+
+                # Lock MUST have been released after builder timeout so reviewer can run immediately
+                ledger_r = root / "r_timeout.jsonl"
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), mock.patch.object(
+                    orchestrator.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["codex"], timeout=5, output=b"codex\nHalfway...\n"),
+                ):
+                    rc_r = orchestrator.main([
+                        "reviewer", "--engine", "codex", "--pass", "binary", "--effort", "medium", "--timeout", "5",
+                        "--prompt", str(prompt), "--out-dir", str(root / "out_r"), "--workdir", str(root),
+                        "--profile", prof, "--ledger", str(ledger_r), "--state-file", str(state_file),
+                        "--run-name", "r_hang",
+                    ])
+                self.assertEqual(rc_r, 124)
+                rec_r = json.loads(ledger_r.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_r["status"], "timed_out")
+                self.assertFalse(rec_r["verdict_valid"])
+                self.assertFalse((root / "out_r" / "r_hang_full.md").exists())
+                self.assertIn("Halfway", (root / "out_r" / "r_hang_raw.log").read_text(encoding="utf-8"))
+
+                # Persistent state file recorded timeout blocker
+                st = orchestrator.inspect_workflow_state(state_file, workdir=root)
+                self.assertEqual(st["blocked"]["error_kind"], "timeout")
+                self.assertEqual(st["recommended_next_action"], "resolve_blocker:timeout")
+
+    def test_persistent_workflow_state_and_triad_status_drift_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+
+            prompt = pathlib.Path(td) / "prompt.md"
+            prompt.write_text("Micro-fix typo in app.py.", encoding="utf-8")
+            prof = str(REPO_ROOT / "examples/generic-code-repo/profile.json")
+            lock_dir = pathlib.Path(td) / "locks"
+            state_file = pathlib.Path(td) / "state.json"
+
+            claude_ok = (
+                json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2, "total_cost_usd": 0.12, "result": "Saved edit cleanly."})
+                + "\n"
+            ).encode("utf-8")
+            codex_ok = b"user\naudit\n\ncodex\nVERDICT: PASS - verified clean.\ntokens used\n1,200\n"
+
+            with mock.patch.dict(os.environ, {"TRIAD_LOCK_DIR": str(lock_dir)}, clear=False):
+                # 1. Builder completes -> status recommends run_reviewer (rc=0)
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="claude"), mock.patch.object(
+                    orchestrator.subprocess, "run", return_value=subprocess.CompletedProcess(["claude"], 0, stdout=claude_ok)
+                ):
+                    rc_b = orchestrator.main([
+                        "builder", "--engine", "claude", "--effort", "low",
+                        "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out_b"),
+                        "--workdir", str(repo), "--profile", prof, "--state-file", str(state_file),
+                    ])
+                self.assertEqual(rc_b, 0)
+                s1 = orchestrator.inspect_workflow_state(state_file, workdir=repo)
+                self.assertIsNone(s1["blocked"])
+                self.assertEqual(s1["recommended_next_action"], "run_reviewer")
+
+                # 2. Reviewer completes -> status confirms verdict matches current artifact (rc=0)
+                with mock.patch.object(orchestrator, "resolve_executable", return_value="codex"), mock.patch.object(
+                    orchestrator.subprocess, "run", return_value=subprocess.CompletedProcess(["codex"], 0, stdout=codex_ok)
+                ):
+                    rc_r = orchestrator.main([
+                        "reviewer", "--engine", "codex", "--pass", "binary", "--effort", "medium",
+                        "--prompt", str(prompt), "--out-dir", str(pathlib.Path(td) / "out_r"),
+                        "--workdir", str(repo), "--profile", prof, "--state-file", str(state_file),
+                    ])
+                self.assertEqual(rc_r, 0)
+                p_ok = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "status", "--state-file", str(state_file), "--workdir", str(repo)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                self.assertEqual(p_ok.returncode, 0)
+                s2 = json.loads(p_ok.stdout)
+                self.assertFalse(s2["artifact_drift_detected"])
+                self.assertTrue(s2["verdict_matches_current_artifact"])
+                self.assertEqual(s2["recommended_next_action"], "inspect_valid_verdict")
+
+                # 3. Workspace changes AFTER review -> `triad status` flags drift (rc=2)
+                (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+                p_drift = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "core/orchestrator.py"), "status", "--state-file", str(state_file), "--workdir", str(repo)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                self.assertEqual(p_drift.returncode, 2)
+                s3 = json.loads(p_drift.stdout)
+                self.assertTrue(s3["artifact_drift_detected"])
+                self.assertFalse(s3["verdict_matches_current_artifact"])
+                self.assertEqual(s3["recommended_next_action"], "re_review_artifact_drifted")
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET
