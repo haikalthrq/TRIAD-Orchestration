@@ -371,24 +371,123 @@ def merge_builder_mode(
     return merged, str(mode)
 
 
-def resolve_engine_model(
+def _apply_role_override(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merge a role sub-override cleanly without leaking stale cross-engine model/range keys."""
+    merged = dict(base)
+    ov = {k: v for k, v in override.items() if k not in ("passes", "fallback")}
+    if "model" in ov and "default_model" not in ov:
+        ov["default_model"] = ov.pop("model")
+    else:
+        ov.pop("model", None)
+
+    prev_engine = str(merged.get("engine") or "").strip().lower()
+    next_engine = str(ov.get("engine") or "").strip().lower()
+    if next_engine and prev_engine and next_engine != prev_engine:
+        for stale_key in ("default_model", "effort_range", "effort_ranges", "models_by_tier", "effort_models"):
+            if stale_key not in ov:
+                merged.pop(stale_key, None)
+    if "effort_range" in ov and "effort_ranges" not in ov:
+        merged.pop("effort_ranges", None)
+    if "effort_ranges" in ov and "effort_range" not in ov:
+        merged.pop("effort_range", None)
+    merged.update(ov)
+    return merged
+
+
+def merge_reviewer_pass(
+    rcfg: dict[str, Any] | None,
+    pass_kind: str,
+    *,
+    use_fallback: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Merge optional `reviewer.passes.<visual|binary>` and `fallback` overrides onto base reviewer config."""
+    raw = dict(rcfg or {})
+    merged = {k: v for k, v in raw.items() if k not in ("passes", "fallback")}
+    pass_override_applied = False
+    pass_fallback: Any = None
+
+    passes = raw.get("passes")
+    if passes is not None:
+        if not isinstance(passes, dict):
+            raise ValueError("Invalid reviewer.passes: expected a JSON object keyed by 'visual' and/or 'binary'")
+        if pass_kind in passes and passes[pass_kind] is not None:
+            pov = passes[pass_kind]
+            if not isinstance(pov, dict):
+                raise ValueError(f"Invalid reviewer.passes.{pass_kind}: expected a JSON object")
+            pass_fallback = pov.get("fallback")
+            merged = _apply_role_override(merged, pov)
+            pass_override_applied = True
+
+    fallback_cfg = pass_fallback if pass_fallback is not None else raw.get("fallback")
+    has_fallback = isinstance(fallback_cfg, dict) and bool(fallback_cfg)
+    if fallback_cfg is not None and not isinstance(fallback_cfg, dict):
+        raise ValueError(f"Invalid reviewer fallback for pass {pass_kind!r}: expected a JSON object")
+
+    fallback_preview: dict[str, Any] | None = None
+    if has_fallback:
+        fb_merged = _apply_role_override(merged, fallback_cfg)
+        fb_engine = str(fb_merged.get("engine") or "codex").strip().lower()
+        fallback_preview = {
+            "engine": fb_engine,
+            "model": fb_merged.get("default_model") or (fb_merged.get("models") or {}).get(fb_engine) or DEFAULT_ENGINE_MODELS.get(fb_engine),
+            "effort_range": fb_merged.get("effort_range") or (fb_merged.get("effort_ranges") or {}).get(fb_engine),
+        }
+
+    if use_fallback:
+        if not has_fallback:
+            raise ValueError(f"No reviewer fallback configured for pass {pass_kind!r}")
+        merged = _apply_role_override(merged, fallback_cfg)
+
+    meta = {
+        "pass_override_applied": pass_override_applied,
+        "fallback_configured": has_fallback,
+        "using_fallback": bool(use_fallback),
+        "fallback_preview": fallback_preview,
+    }
+    return merged, meta
+
+
+def _parse_tier_routing_entry(key: str, val: Any) -> tuple[str, str | None] | None:
+    """Parse a `models_by_tier` entry: either a model string or `{\"model\": str, \"effort\"?: str}`."""
+    if isinstance(val, str) and val.strip():
+        return val.strip(), None
+    if isinstance(val, dict):
+        model_raw = val.get("model")
+        if not isinstance(model_raw, str) or not model_raw.strip():
+            raise ValueError(f"Invalid models_by_tier[{key!r}] object: requires non-empty string 'model'")
+        eff_raw = val.get("effort")
+        eff_norm: str | None = None
+        if eff_raw is not None and str(eff_raw).strip():
+            eff_norm = str(eff_raw).strip().lower()
+            if eff_norm not in EFFORT_ORDER:
+                raise ValueError(
+                    f"Invalid models_by_tier[{key!r}].effort {eff_raw!r}: expected one of {EFFORT_ORDER}"
+                )
+        return model_raw.strip(), eff_norm
+    return None
+
+
+def resolve_tier_routing(
     cli_model: str | None,
+    cli_effort: str | None,
     role_cfg: dict[str, Any],
     engine: str,
     default_engine: str,
-    effort: str | None = None,
+    effort: str,
     tier: str | None = None,
-) -> str:
-    """Resolve model ID for the selected engine/effort without leaking another engine's model name.
+    *,
+    mechanical_low: bool = False,
+) -> tuple[str, str, bool]:
+    """Resolve `(model, effective_effort, effort_remapped)` for the selected engine and routing tier.
 
-    Supports optional cross-engine-safe tier routing via `models_by_tier` (canonical)
-    or `effort_models` (backward-compatible alias):
-      - nested: `{ "<engine>": { "low": "...", "high": "..." } }` applies to that specific engine
-      - flat:   `{ "low": "...", "medium": "...", ... }` applies ONLY when `engine == configured_engine`
+    Supports cross-engine-safe tier routing via `models_by_tier` (canonical) or `effort_models` (alias):
+      - nested: `{ "<engine>": { "low": "model" | {"model": "...", "effort": "..."} } }`
+      - flat:   `{ "low": "model" | {"model": "...", "effort": "..."} }` (ONLY when `engine == configured_engine`)
+    Explicit CLI `--model` / `--effort` overrides always take precedence, and `mechanical_low` never escalates above `low`.
     """
-    if cli_model:
-        return cli_model
     configured_engine = str(role_cfg.get("engine") or default_engine)
+    if cli_model:
+        return cli_model, effort, False
 
     alias_map = {"micro": "low", "standard": "medium", "heavy": "high"}
     candidates: list[str] = []
@@ -400,6 +499,8 @@ def resolve_engine_model(
         if t_norm in alias_map:
             candidates.append(alias_map[t_norm])
 
+    matched_model: str | None = None
+    matched_effort: str | None = None
     if candidates:
         for cfg_key in ("models_by_tier", "effort_models"):
             routing = role_cfg.get(cfg_key)
@@ -408,22 +509,63 @@ def resolve_engine_model(
             tier_map: dict[str, Any] | None = None
             if isinstance(routing.get(engine), dict):
                 tier_map = routing[engine]
-            elif engine == configured_engine:
-                flat_map = {k: v for k, v in routing.items() if isinstance(v, str) and v}
+            elif engine == configured_engine and not any(k in SUPPORTED_ENGINES for k in routing):
+                flat_map = {
+                    k: v
+                    for k, v in routing.items()
+                    if (isinstance(v, str) and v.strip()) or (isinstance(v, dict) and "model" in v)
+                }
                 if flat_map:
                     tier_map = flat_map
             if tier_map:
                 for key in candidates:
-                    val = tier_map.get(key)
-                    if isinstance(val, str) and val:
-                        return val
+                    if key in tier_map:
+                        parsed = _parse_tier_routing_entry(key, tier_map[key])
+                        if parsed is not None:
+                            matched_model, matched_effort = parsed
+                            break
+                if matched_model:
+                    break
 
-    models_map = role_cfg.get("models")
-    if isinstance(models_map, dict) and models_map.get(engine):
-        return str(models_map[engine])
-    if engine == configured_engine and role_cfg.get("default_model"):
-        return str(role_cfg["default_model"])
-    return DEFAULT_ENGINE_MODELS[engine]
+    if matched_model:
+        final_model = matched_model
+    else:
+        models_map = role_cfg.get("models")
+        if isinstance(models_map, dict) and models_map.get(engine):
+            final_model = str(models_map[engine])
+        elif engine == configured_engine and role_cfg.get("default_model"):
+            final_model = str(role_cfg["default_model"])
+        else:
+            final_model = DEFAULT_ENGINE_MODELS[engine]
+
+    if cli_effort:
+        final_effort = str(cli_effort).strip().lower()
+        return final_model, final_effort, False
+    final_effort = effort
+    if not mechanical_low and matched_effort:
+        final_effort = matched_effort
+    return final_model, final_effort, (final_effort != effort)
+
+
+def resolve_engine_model(
+    cli_model: str | None,
+    role_cfg: dict[str, Any],
+    engine: str,
+    default_engine: str,
+    effort: str | None = None,
+    tier: str | None = None,
+) -> str:
+    """Resolve model ID for the selected engine/effort without leaking another engine's model name."""
+    model, _, _ = resolve_tier_routing(
+        cli_model=cli_model,
+        cli_effort=None,
+        role_cfg=role_cfg,
+        engine=engine,
+        default_engine=default_engine,
+        effort=effort or "",
+        tier=tier,
+    )
+    return model
 
 
 def validate_reviewer_images(
@@ -2182,14 +2324,19 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         reason = f"{range_note} (fixed --tier {args.tier})" if range_note else f"fixed --tier {args.tier}"
         mixed = False
 
-    model = resolve_engine_model(
+    routing_tier = effort
+    model, effort, effort_remapped = resolve_tier_routing(
         args.model,
+        args.effort or None,
         bcfg,
         engine,
         default_engine="claude",
-        effort=effort,
+        effort=routing_tier,
         tier=args.tier,
+        mechanical_low=mechanical_low,
     )
+    if effort_remapped:
+        reason = f"{reason} [tier '{routing_tier}' remapped effort -> '{effort}' via models_by_tier]"
 
     if mixed:
         print(
@@ -2366,6 +2513,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "model": model,
         "tier": args.tier,
         "effort": effort,
+        **({"routing_tier": routing_tier} if effort_remapped else {}),
         "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
         "mechanical_low": mechanical_low,
@@ -2525,6 +2673,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             }
 
         summary["guidance_mode"] = guidance_mode
+        if effort_remapped:
+            summary["routing_tier"] = routing_tier
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
@@ -2591,7 +2741,12 @@ def _cmd_builder(args: argparse.Namespace) -> int:
 
 def _cmd_reviewer(args: argparse.Namespace) -> int:
     prof, prof_source, _ = resolve_profile(args.profile, args.workdir)
-    rcfg = prof.get("reviewer", {})
+    rcfg, pass_meta = merge_reviewer_pass(
+        prof.get("reviewer", {}),
+        args.pass_kind,
+        use_fallback=bool(getattr(args, "use_fallback", False)),
+    )
+    effective_prof = {**prof, "reviewer": rcfg}
     prompt_path = pathlib.Path(args.prompt)
     prompt_text = prompt_path.read_text(encoding="utf-8")
 
@@ -2634,7 +2789,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         elif token_budget_hit:
             budget_block_kind = "reviewer_token_budget_exceeded"
 
-    active_range = resolve_effort_range(role=role_key, profile=prof, engine=engine)
+    active_range = resolve_effort_range(role=role_key, profile=effective_prof, engine=engine)
     if args.effort:
         effort = args.effort
         reason = "explicit --effort override"
@@ -2650,7 +2805,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 prompt_text,
                 role=role_key,
                 escalated_from=args.escalated_from,
-                profile=prof,
+                profile=effective_prof,
                 engine=engine,
             )
             effort, reason = dec.effort, dec.reason
@@ -2658,14 +2813,18 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
         effort = tier_map[args.tier]
         reason = f"fixed --tier {args.tier}"
-    model = resolve_engine_model(
+    routing_tier = effort
+    model, effort, effort_remapped = resolve_tier_routing(
         args.model,
+        args.effort or None,
         rcfg,
         engine,
         default_engine="codex",
-        effort=effort,
+        effort=routing_tier,
         tier=args.tier,
     )
+    if effort_remapped:
+        reason = f"{reason} [tier '{routing_tier}' remapped effort -> '{effort}' via models_by_tier]"
 
     out_dir = pathlib.Path(args.out_dir)
     run_id = str(getattr(args, "run_id", "") or "").strip() or generate_run_id()
@@ -2785,9 +2944,13 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         "profile_source": prof_source,
         "model": model,
         "pass": args.pass_kind,
+        "pass_override_applied": pass_meta["pass_override_applied"],
+        "using_fallback": pass_meta["using_fallback"],
+        "fallback_configured": pass_meta["fallback_configured"],
         "scope": effective_scope,
         "tier": args.tier,
         "effort": effort,
+        **({"routing_tier": routing_tier} if effort_remapped else {}),
         "effort_range": list(active_range) if active_range else None,
         "effort_reason": reason,
         "budget_guard": {
@@ -3057,6 +3220,10 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             }
 
         summary["scope"] = effective_scope
+        summary["using_fallback"] = pass_meta["using_fallback"]
+        summary["fallback_configured"] = pass_meta["fallback_configured"]
+        if effort_remapped:
+            summary["routing_tier"] = routing_tier
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
@@ -3091,6 +3258,13 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 status = "timed_out"
             elif error_kind == "quota_exceeded":
                 status = "blocked_quota"
+                if pass_meta["fallback_configured"] and not pass_meta["using_fallback"]:
+                    summary["recommended_fallback"] = pass_meta["fallback_preview"]
+                    print(
+                        f"HINT: Primary reviewer hit quota. Re-run with --use-fallback "
+                        f"({pass_meta['fallback_preview']}).",
+                        file=sys.stderr,
+                    )
             elif error_kind == "content_filter":
                 status = "blocked_content_filter"
             else:
@@ -3147,13 +3321,25 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
 
 def _cmd_classify(args: argparse.Namespace) -> int:
     prof, _, _ = resolve_profile(args.profile, args.workdir)
+    effective_prof = prof
+    engine = args.engine
+    if args.role in ("reviewer-visual", "reviewer-binary"):
+        pass_kind = args.role.split("-", 1)[1]
+        rcfg, _ = merge_reviewer_pass(
+            prof.get("reviewer", {}),
+            pass_kind,
+            use_fallback=bool(getattr(args, "use_fallback", False)),
+        )
+        effective_prof = {**prof, "reviewer": rcfg}
+        if not engine and rcfg.get("engine"):
+            engine = str(rcfg["engine"]).strip().lower()
     text = pathlib.Path(args.prompt).read_text(encoding="utf-8")
     dec = classify_effort(
         text,
         role=args.role,
         escalated_from=args.escalated_from,
-        profile=prof,
-        engine=args.engine,
+        profile=effective_prof,
+        engine=engine,
     )
     print(json.dumps(dataclasses.asdict(dec), indent=2))
     return 0
@@ -3309,6 +3495,11 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--workdir", default=".")
     pr.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
     pr.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Reviewer (codex, claude, agy, omp)")
+    pr.add_argument(
+        "--use-fallback",
+        action="store_true",
+        help="Apply the profile's configured reviewer fallback for this pass (reviewer.passes.<pass>.fallback or reviewer.fallback)",
+    )
     pr.add_argument("--model", default=None)
     pr.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pr.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
@@ -3357,6 +3548,7 @@ def main(argv: list[str] | None = None) -> int:
     pc.add_argument("--prompt", required=True)
     pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary"], default="builder")
     pc.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="Optional engine to apply engine-specific effort range (e.g. codex -> medium..high)")
+    pc.add_argument("--use-fallback", action="store_true", help="Classify against the configured reviewer fallback for reviewer-visual / reviewer-binary")
     pc.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
     pc.add_argument("--workdir", default=".")
     pc.add_argument("--profile", default=None, help="Path to profile.json, 'auto', or omit to use <workdir>/.triad/profile.json")

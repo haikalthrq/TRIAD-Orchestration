@@ -81,6 +81,7 @@ function Invoke-TriadReviewer {
         [ValidateSet('','low','medium','high','xhigh','max')][string]$Effort = '',
         [ValidateSet('','low','medium','high','xhigh')][string]$EscalatedFrom = '',
         [string[]]$Images = @(),
+        [switch]$UseFallback,
         [string]$RunName = 'reviewer',
         [string]$Ledger = '',
         [switch]$NoEphemeral,
@@ -93,6 +94,7 @@ function Invoke-TriadReviewer {
     if ($Effort)        { $pyArgs += @('--effort', $Effort) }
     if ($EscalatedFrom) { $pyArgs += @('--escalated-from', $EscalatedFrom) }
     if ($Images.Count -gt 0) { $pyArgs += '--images'; $pyArgs += $Images }
+    if ($UseFallback)   { $pyArgs += '--use-fallback' }
     if ($Ledger)        { $pyArgs += @('--ledger', $Ledger) }
     if ($NoEphemeral)   { $pyArgs += '--no-ephemeral' }
     if ($DryRun)        { $pyArgs += '--dry-run' }
