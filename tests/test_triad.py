@@ -3484,6 +3484,44 @@ class TestPerPassReviewerAndTierEffortRouting(unittest.TestCase):
             with self.assertRaises(ValueError):
                 orchestrator.merge_reviewer_pass({"engine": "codex"}, "binary", use_fallback=True)
 
+    def test_implicit_default_reviewer_engine_does_not_leak_model_on_override_or_fallback(self) -> None:
+        # Profiles that omit explicit `reviewer.engine` default to `codex`.
+        # Switching engine in `passes.<kind>` or `fallback` without setting `default_model`
+        # must clear stale codex model/range/tier keys instead of leaking them.
+        rcfg = {
+            "default_model": "gpt-6.3-astra",
+            "effort_range": ["low", "medium"],
+            "models_by_tier": {"low": "gpt-6.3-astra"},
+            "passes": {
+                "visual": {"engine": "agy"},
+            },
+            "fallback": {"engine": "claude"},
+        }
+
+        vis_merged, vis_meta = orchestrator.merge_reviewer_pass(rcfg, "visual", use_fallback=False)
+        self.assertEqual(vis_merged["engine"], "agy")
+        self.assertNotIn("default_model", vis_merged)
+        self.assertNotIn("effort_range", vis_merged)
+        self.assertNotIn("models_by_tier", vis_merged)
+        vis_model, _, _ = orchestrator.resolve_tier_routing(
+            None, None, vis_merged, "agy", "codex", "medium", "auto",
+        )
+        self.assertEqual(vis_model, orchestrator.DEFAULT_ENGINE_MODELS["agy"])
+        self.assertEqual(vis_meta["fallback_preview"]["engine"], "claude")
+        self.assertEqual(vis_meta["fallback_preview"]["model"], orchestrator.DEFAULT_ENGINE_MODELS["claude"])
+        self.assertIsNone(vis_meta["fallback_preview"]["effort_range"])
+
+        fb_merged, fb_meta = orchestrator.merge_reviewer_pass(rcfg, "binary", use_fallback=True)
+        self.assertEqual(fb_merged["engine"], "claude")
+        self.assertNotIn("default_model", fb_merged)
+        self.assertNotIn("effort_range", fb_merged)
+        self.assertNotIn("models_by_tier", fb_merged)
+        self.assertEqual(fb_meta["fallback_preview"]["model"], orchestrator.DEFAULT_ENGINE_MODELS["claude"])
+        fb_model, _, _ = orchestrator.resolve_tier_routing(
+            None, None, fb_merged, "claude", "codex", "medium", "auto",
+        )
+        self.assertEqual(fb_model, orchestrator.DEFAULT_ENGINE_MODELS["claude"])
+
 
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:

@@ -371,7 +371,12 @@ def merge_builder_mode(
     return merged, str(mode)
 
 
-def _apply_role_override(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+def _apply_role_override(
+    base: dict[str, Any],
+    override: dict[str, Any],
+    *,
+    default_engine: str = "",
+) -> dict[str, Any]:
     """Merge a role sub-override cleanly without leaking stale cross-engine model/range keys."""
     merged = dict(base)
     ov = {k: v for k, v in override.items() if k not in ("passes", "fallback")}
@@ -380,7 +385,7 @@ def _apply_role_override(base: dict[str, Any], override: dict[str, Any]) -> dict
     else:
         ov.pop("model", None)
 
-    prev_engine = str(merged.get("engine") or "").strip().lower()
+    prev_engine = str(merged.get("engine") or default_engine).strip().lower()
     next_engine = str(ov.get("engine") or "").strip().lower()
     if next_engine and prev_engine and next_engine != prev_engine:
         for stale_key in ("default_model", "effort_range", "effort_ranges", "models_by_tier", "effort_models"):
@@ -415,7 +420,7 @@ def merge_reviewer_pass(
             if not isinstance(pov, dict):
                 raise ValueError(f"Invalid reviewer.passes.{pass_kind}: expected a JSON object")
             pass_fallback = pov.get("fallback")
-            merged = _apply_role_override(merged, pov)
+            merged = _apply_role_override(merged, pov, default_engine="codex")
             pass_override_applied = True
 
     fallback_cfg = pass_fallback if pass_fallback is not None else raw.get("fallback")
@@ -425,7 +430,7 @@ def merge_reviewer_pass(
 
     fallback_preview: dict[str, Any] | None = None
     if has_fallback:
-        fb_merged = _apply_role_override(merged, fallback_cfg)
+        fb_merged = _apply_role_override(merged, fallback_cfg, default_engine="codex")
         fb_engine = str(fb_merged.get("engine") or "codex").strip().lower()
         fallback_preview = {
             "engine": fb_engine,
@@ -436,7 +441,7 @@ def merge_reviewer_pass(
     if use_fallback:
         if not has_fallback:
             raise ValueError(f"No reviewer fallback configured for pass {pass_kind!r}")
-        merged = _apply_role_override(merged, fallback_cfg)
+        merged = _apply_role_override(merged, fallback_cfg, default_engine="codex")
 
     meta = {
         "pass_override_applied": pass_override_applied,
