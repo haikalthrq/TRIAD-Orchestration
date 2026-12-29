@@ -1,8 +1,10 @@
 {
   "name": "roblox-studio",
-  "description": "Production-verified TRIAD profile for local Roblox Studio (.rbxl) development with single-writer MCP isolation and Lune Pass 2 verification.",
+  "description": "Production-verified TRIAD profile for local Roblox Studio (.rbxl) development with single-writer MCP isolation, adaptive Play Solo sub-mode, per-pass Reviewer overrides with declarative fallback, and streaming Python .rbxl Pass 2 verification.",
   "builder": {
+    "engine": "claude",
     "default_model": "claude-opus-5-6",
+    "guidance_mode": "autonomous",
     "effort_range": [
       "low",
       "high"
@@ -14,9 +16,11 @@
     "modes": {
       "playtest": {
         "description": "Read-only Play Solo QA & walkability runner (still the Executor role in TRIAD): cost-efficient model, live Play Solo/navigation/console tools enabled, save_place & file-edit tools physically blocked.",
+        "engine": "claude",
         "default_model": "claude-sonnet-5-6",
+        "guidance_mode": "autonomous",
         "effort_range": [
-          "medium",
+          "low",
           "high"
         ],
         "allowed_tools": [
@@ -143,8 +147,48 @@
     ]
   },
   "reviewer": {
+    "engine": "codex",
     "default_model": "gpt-6.3-astra",
-    "max_images": 8
+    "effort_range": [
+      "medium",
+      "high"
+    ],
+    "max_images": 8,
+    "passes": {
+      "visual": {
+        "engine": "codex",
+        "model": "gpt-6.3-astra",
+        "effort_range": [
+          "medium",
+          "high"
+        ],
+        "max_images": 8,
+        "fallback": {
+          "engine": "claude",
+          "model": "claude-opus-5-6",
+          "effort_range": [
+            "medium",
+            "high"
+          ]
+        }
+      },
+      "binary": {
+        "engine": "claude",
+        "model": "claude-sonnet-5-6",
+        "effort_range": [
+          "low",
+          "high"
+        ],
+        "fallback": {
+          "engine": "codex",
+          "model": "gpt-6.3-astra",
+          "effort_range": [
+            "medium",
+            "high"
+          ]
+        }
+      }
+    }
   },
   "effort_signals": {
     "low": [

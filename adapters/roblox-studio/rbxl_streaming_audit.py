@@ -23,6 +23,7 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import struct
 import subprocess
 import time
@@ -60,7 +61,8 @@ def _build_orient_table() -> dict[int, tuple[float, ...]]:
         by = rz * ux - rx * uz
         bz = rx * uy - ry * ux
         if abs(bx) + abs(by) + abs(bz) > 0.5:
-            table[oid] = (rx, ux, bx, ry, uy, by, rz, uz, bz)
+            # Roblox binary CFrame orient_id is 1-indexed (0 = full 9-float matrix; 1..36 = axis-aligned IDs; 2 = identity)
+            table[oid + 1] = (rx, ux, bx, ry, uy, by, rz, uz, bz)
     return table
 
 
@@ -413,6 +415,8 @@ def extract_manifest(
 
     unanchored_total = 0
     unanchored_ws = 0
+    mirrored_cframes_ws = 0
+    mirrored_cframe_samples: list[str] = []
     sg_bytes = 0
     sg_chunks = 0
     sg_slots: dict[int, int] = {s: 0 for s in tracked_terrain_slots}
@@ -484,9 +488,20 @@ def extract_manifest(
                     oid = data[pos]
                     pos += 1
                     if oid == 0:
-                        if r in keep_part_refs:
-                            rots[i] = struct.unpack_from("<9f", data, pos)
+                        m = struct.unpack_from("<9f", data, pos)
                         pos += 36
+                        if r in ws_desc_set:
+                            det = (
+                                m[0] * (m[4] * m[8] - m[5] * m[7])
+                                - m[1] * (m[3] * m[8] - m[5] * m[6])
+                                + m[2] * (m[3] * m[7] - m[4] * m[6])
+                            )
+                            if (not math.isfinite(det)) or det < 0.0:
+                                mirrored_cframes_ws += 1
+                                if len(mirrored_cframe_samples) < 10:
+                                    mirrored_cframe_samples.append(full_path(r))
+                        if r in keep_part_refs:
+                            rots[i] = m
                     elif r in keep_part_refs:
                         rots[i] = _ORIENT_TABLE.get(oid, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
                 xs = _read_interleaved_f32(data, pos, n)
@@ -605,6 +620,7 @@ def extract_manifest(
         "file": {"path": str(rbxl_path), "name": rbxl_path.name, "size_bytes": size_bytes, "sha256": sha256_hex},
         "workspace_top": {"count": len(ws_top), "names": ws_top},
         "unanchored": {"workspace": unanchored_ws, "total": unanchored_total},
+        "mirrored_cframes": {"workspace": mirrored_cframes_ws, "samples": mirrored_cframe_samples},
         "protected_subtrees": protected_out,
         "archives": archives_out,
         "scripts": {"count": len(scripts_out), "sha256_by_path": dict(sorted(scripts_out.items()))},
@@ -629,6 +645,12 @@ def compare_manifests(
     allow = allow_color_only or set()
     p0: list[str] = []
     p1: list[str] = []
+
+    mir_ws = cur.get("mirrored_cframes", {}).get("workspace", 0)
+    if mir_ws > 0:
+        samples = cur.get("mirrored_cframes", {}).get("samples", [])
+        sample_str = f" (e.g. {', '.join(samples[:3])})" if samples else ""
+        p0.append(f"{mir_ws} Workspace BaseParts have mirrored/non-finite CFrames (det < 0 or NaN){sample_str}")
 
     prot: dict[str, dict[str, Any]] = {}
     for k, c in cur["protected_subtrees"].items():
@@ -694,6 +716,7 @@ def compare_manifests(
         "archives_prior_identical": f"{prior_ok}/{prior_tot}",
         "scripts_changed": changed_scripts,
         "unanchored_delta": unanch_delta,
+        "mirrored_cframes_workspace": mir_ws,
     }
 
 
