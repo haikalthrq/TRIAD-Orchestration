@@ -678,6 +678,7 @@ class TestRobloxStreamingAudit(unittest.TestCase):
         cls,
         *,
         part_pos: tuple[float, float, float] = (10.0, 5.0, -20.0),
+        part_rot: tuple[float, ...] | None = None,
         part_rgb: tuple[int, int, int] = (86, 85, 83),
         script_src: str = "return 42",
         slot42_count: int = 12,
@@ -728,8 +729,12 @@ class TestRobloxStreamingAudit(unittest.TestCase):
         chunks.append(prop_str(3, "AttributesSerialize", [b"", attr7]))
 
         # Part CFrame, size, planar Color3uint8, Anchored
+        if part_rot is not None:
+            rot_bytes = bytes([0x00]) + _st.pack("<9f", *part_rot) + bytes([0x02])
+        else:
+            rot_bytes = bytes([0x02, 0x02])
         cf_body = (
-            bytes([0x02, 0x02])
+            rot_bytes
             + cls._interleave_f32([part_pos[0], 0.0])
             + cls._interleave_f32([part_pos[1], 0.0])
             + cls._interleave_f32([part_pos[2], 0.0])
@@ -806,6 +811,23 @@ class TestRobloxStreamingAudit(unittest.TestCase):
             self.assertEqual(rep_bad["verdict"], "FAIL")
             self.assertTrue(any("scripts changed" in x for x in rep_bad["p0_issues"]))
             self.assertTrue(any("Terrain slot 42 dropped" in x for x in rep_bad["p0_issues"]))
+
+            # 4. 1-indexed _ORIENT_TABLE[2] MUST decode to identity (0x02 in Roblox binary CFrames)
+            self.assertEqual(mod._ORIENT_TABLE[2], (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+            # 5. Mirrored CFrame (det = -1) & NaN rotation matrix in Workspace -> P0 FAIL
+            f_mir = td / "mirrored.rbxl"
+            f_mir.write_bytes(self._build_synthetic_rbxl(part_rot=(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)))
+            rep_mir = mod.compare_manifests(mod.extract_manifest(f_mir, protected_subtrees=subtrees), base_man)
+            self.assertEqual(rep_mir["verdict"], "FAIL")
+            self.assertEqual(rep_mir["mirrored_cframes_workspace"], 1)
+            self.assertTrue(any("mirrored/non-finite CFrames" in x for x in rep_mir["p0_issues"]))
+
+            f_nan = td / "nan_cf.rbxl"
+            f_nan.write_bytes(self._build_synthetic_rbxl(part_rot=(float("nan"), 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)))
+            rep_nan = mod.compare_manifests(mod.extract_manifest(f_nan, protected_subtrees=subtrees), base_man)
+            self.assertEqual(rep_nan["verdict"], "FAIL")
+            self.assertEqual(rep_nan["mirrored_cframes_workspace"], 1)
 
 
 class TestAutoProfileAndInit(unittest.TestCase):
@@ -1784,6 +1806,56 @@ class TestModelsByTierAndPlaytestMode(unittest.TestCase):
             disallowed_idx = plan["command"].index("--disallowedTools") + 1
             self.assertNotIn("mcp__Roblox_Studio__save_place", plan["command"][allowed_idx])
             self.assertIn("mcp__Roblox_Studio__save_place", plan["command"][disallowed_idx])
+
+    def test_roblox_per_pass_reviewer_and_fallback(self) -> None:
+        profile_path = REPO_ROOT / "adapters/roblox-studio/profile.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            brief = td / "rev_brief.md"
+            brief.write_text("Audit corridor geometry, turnout gauge, and visual fidelity.\n", encoding="utf-8")
+            img = td / "view.jpg"
+            img.write_bytes(b"\xff\xd8\xff\xd9")
+
+            def _run_rev(extra: list[str]) -> dict:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "core/orchestrator.py"),
+                        "reviewer",
+                        "--prompt", str(brief),
+                        "--out-dir", str(td / "out"),
+                        "--workdir", str(REPO_ROOT),
+                        "--profile", str(profile_path),
+                        "--dry-run",
+                        *extra,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return json.loads(proc.stdout)
+
+            p1 = _run_rev(["--pass", "visual", "--images", str(img)])
+            self.assertEqual(p1["engine"], "codex")
+            self.assertEqual(p1["model"], "gpt-6.3-astra")
+            self.assertEqual(p1["effort_range"], ["medium", "high"])
+            self.assertIn(p1["effort"], ("medium", "high"))
+
+            p1_fb = _run_rev(["--pass", "visual", "--use-fallback", "--images", str(img)])
+            self.assertEqual(p1_fb["engine"], "claude")
+            self.assertEqual(p1_fb["model"], "claude-opus-5-6")
+            self.assertTrue(p1_fb["using_fallback"])
+
+            p2 = _run_rev(["--pass", "binary"])
+            self.assertEqual(p2["engine"], "claude")
+            self.assertEqual(p2["model"], "claude-sonnet-5-6")
+            self.assertEqual(p2["effort_range"], ["low", "high"])
+            self.assertTrue(p2["zero_user_mcp"])
+
+            p2_fb = _run_rev(["--pass", "binary", "--use-fallback"])
+            self.assertEqual(p2_fb["engine"], "codex")
+            self.assertEqual(p2_fb["model"], "gpt-6.3-astra")
+            self.assertTrue(p2_fb["using_fallback"])
 
 
 class TestHookIsolationVanillaWebAndSandboxGuards(unittest.TestCase):
