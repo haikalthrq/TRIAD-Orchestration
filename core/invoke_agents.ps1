@@ -46,6 +46,13 @@ function Invoke-TriadBuilder {
         [string]$SettingSources = '',
         [switch]$DisableUserHooks,
         [string]$RunName = 'builder',
+        [string]$CycleId = '',
+        [string]$TaskId = '',
+        [string]$ProjectType = '',
+        [string]$TaskType = '',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Complexity = '',
+        [string]$Harness = '',
+        [ValidateSet('','unknown','subscription','api','mixed')][string]$BillingMode = '',
         [string]$Ledger = '',
         [switch]$NoEphemeral,
         [switch]$DryRun
@@ -61,6 +68,13 @@ function Invoke-TriadBuilder {
     if ($McpConfig)        { $pyArgs += @('--mcp-config', $McpConfig) }
     if ($SettingSources)   { $pyArgs += @('--setting-sources', $SettingSources) }
     if ($DisableUserHooks) { $pyArgs += '--disable-user-hooks' }
+    if ($CycleId)          { $pyArgs += @('--cycle-id', $CycleId) }
+    if ($TaskId)           { $pyArgs += @('--task-id', $TaskId) }
+    if ($ProjectType)      { $pyArgs += @('--project-type', $ProjectType) }
+    if ($TaskType)         { $pyArgs += @('--task-type', $TaskType) }
+    if ($Complexity)       { $pyArgs += @('--complexity', $Complexity) }
+    if ($Harness)          { $pyArgs += @('--harness', $Harness) }
+    if ($BillingMode)      { $pyArgs += @('--billing-mode', $BillingMode) }
     if ($Ledger)           { $pyArgs += @('--ledger', $Ledger) }
     if ($NoEphemeral)      { $pyArgs += '--no-ephemeral' }
     if ($DryRun)           { $pyArgs += '--dry-run' }
@@ -83,6 +97,13 @@ function Invoke-TriadReviewer {
         [string[]]$Images = @(),
         [switch]$UseFallback,
         [string]$RunName = 'reviewer',
+        [string]$CycleId = '',
+        [string]$TaskId = '',
+        [string]$ProjectType = '',
+        [string]$TaskType = '',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Complexity = '',
+        [string]$Harness = '',
+        [ValidateSet('','unknown','subscription','api','mixed')][string]$BillingMode = '',
         [string]$Ledger = '',
         [switch]$NoEphemeral,
         [switch]$DryRun
@@ -95,8 +116,37 @@ function Invoke-TriadReviewer {
     if ($EscalatedFrom) { $pyArgs += @('--escalated-from', $EscalatedFrom) }
     if ($Images.Count -gt 0) { $pyArgs += '--images'; $pyArgs += $Images }
     if ($UseFallback)   { $pyArgs += '--use-fallback' }
+    if ($CycleId)       { $pyArgs += @('--cycle-id', $CycleId) }
+    if ($TaskId)        { $pyArgs += @('--task-id', $TaskId) }
+    if ($ProjectType)   { $pyArgs += @('--project-type', $ProjectType) }
+    if ($TaskType)      { $pyArgs += @('--task-type', $TaskType) }
+    if ($Complexity)    { $pyArgs += @('--complexity', $Complexity) }
+    if ($Harness)       { $pyArgs += @('--harness', $Harness) }
+    if ($BillingMode)   { $pyArgs += @('--billing-mode', $BillingMode) }
     if ($Ledger)        { $pyArgs += @('--ledger', $Ledger) }
     if ($NoEphemeral)   { $pyArgs += '--no-ephemeral' }
     if ($DryRun)        { $pyArgs += '--dry-run' }
+    & python @pyArgs
+}
+
+function Invoke-TriadEval {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string[]]$Ledger,
+        [ValidateSet('json','markdown')][string]$Format = 'markdown',
+        [int]$MinSamples = 5,
+        [string]$ProjectType = '',
+        [string]$TaskType = '',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Complexity = '',
+        [string]$Harness = '',
+        [string]$Out = ''
+    )
+    $pyArgs = @($script:OrchestratorPy, 'eval', '--format', $Format, '--min-samples', "$MinSamples")
+    foreach ($lp in $Ledger) { $pyArgs += @('--ledger', $lp) }
+    if ($ProjectType) { $pyArgs += @('--project-type', $ProjectType) }
+    if ($TaskType)    { $pyArgs += @('--task-type', $TaskType) }
+    if ($Complexity)  { $pyArgs += @('--complexity', $Complexity) }
+    if ($Harness)     { $pyArgs += @('--harness', $Harness) }
+    if ($Out)         { $pyArgs += @('--out', $Out) }
     & python @pyArgs
 }
