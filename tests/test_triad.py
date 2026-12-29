@@ -4170,6 +4170,172 @@ class TestCrossCycleTelemetryAndEvalReport(unittest.TestCase):
             self.assertEqual(s3["recommendation"]["status"], "no_reliable_candidate")
             self.assertIsNone(s3["recommendation"]["recommended_config"])
 
+    def test_effective_per_accepted_ranking_cross_model_guard_and_cycle_inheritance(self) -> None:
+        import io
+        from unittest import mock
+
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ledger = root / "opt.jsonl"
+
+            def _add(rec: dict) -> None:
+                with ledger.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+
+            # Case 1: Adaptive cheap policy (1/5 escalated, total $0.45/accepted, 45s) MUST beat
+            # zero-escalation expensive policy ($3.50/accepted, 180s) at identical 100% acceptance!
+            for i in range(5):
+                cid_adapt = f"adapt_{i}"
+                _add({
+                    "record_type": "run", "run_id": f"r_{cid_adapt}_1", "cycle_id": cid_adapt, "role": "builder",
+                    "engine": "claude", "model": "claude-sonnet-5-6", "effort": "low",
+                    "project_type": "backend-api", "task_type": "feature", "complexity": "medium", "harness": "triad",
+                    "rc": 0, "status": "completed", "duration_sec": 35.0, "tokens": 12000, "cost_usd": 0.35,
+                })
+                if i == 0:
+                    _add({
+                        "record_type": "run", "run_id": f"r_{cid_adapt}_2", "cycle_id": cid_adapt, "role": "builder",
+                        "engine": "claude", "model": "claude-sonnet-5-6", "effort": "medium", "escalated_from": "low",
+                        "project_type": "backend-api", "task_type": "feature", "complexity": "medium", "harness": "triad",
+                        "rc": 0, "status": "completed", "duration_sec": 50.0, "tokens": 20000, "cost_usd": 0.50,
+                    })
+                _add(eval_report.build_cycle_outcome_record(
+                    cycle_id=cid_adapt, pass1_verdict="not_applicable", pass2_verdict="pass", acceptance="accepted",
+                ))
+
+                cid_exp = f"exp_{i}"
+                _add({
+                    "record_type": "run", "run_id": f"r_{cid_exp}_1", "cycle_id": cid_exp, "role": "builder",
+                    "engine": "claude", "model": "claude-opus-5-6", "effort": "high",
+                    "project_type": "backend-api", "task_type": "feature", "complexity": "medium", "harness": "triad",
+                    "rc": 0, "status": "completed", "duration_sec": 180.0, "tokens": 50000, "cost_usd": 3.50,
+                })
+                _add(eval_report.build_cycle_outcome_record(
+                    cycle_id=cid_exp, pass1_verdict="not_applicable", pass2_verdict="pass", acceptance="accepted",
+                ))
+
+            # Case 2: Failed-cycle waste MUST be priced into effective cost per accepted task:
+            # Model A: $0.50/cycle, 4/5 accepted -> $2.50 / 4 = $0.625 effective/accepted (within 10% drop of 80% vs 100%? use 9/10 vs 10/10 -> 10% drop!)
+            for i in range(10):
+                cid_flaky = f"flaky_{i}"
+                _add({
+                    "record_type": "run", "run_id": f"r_{cid_flaky}", "cycle_id": cid_flaky, "role": "builder",
+                    "engine": "claude", "model": "claude-sonnet-5-6", "effort": "low",
+                    "project_type": "backend-api", "task_type": "refactor", "complexity": "medium", "harness": "triad",
+                    "rc": 0, "status": "completed", "duration_sec": 50.0, "tokens": 15000, "cost_usd": 0.50,
+                })
+                _add(eval_report.build_cycle_outcome_record(
+                    cycle_id=cid_flaky, pass1_verdict="not_applicable",
+                    pass2_verdict=("pass" if i < 9 else "fail"),
+                    acceptance=("accepted" if i < 9 else "failed"),
+                ))
+
+                cid_steady = f"steady_{i}"
+                _add({
+                    "record_type": "run", "run_id": f"r_{cid_steady}", "cycle_id": cid_steady, "role": "builder",
+                    "engine": "claude", "model": "claude-sonnet-5-6", "effort": "medium",
+                    "project_type": "backend-api", "task_type": "refactor", "complexity": "medium", "harness": "triad",
+                    "rc": 0, "status": "completed", "duration_sec": 52.0, "tokens": 15500, "cost_usd": 0.52,
+                })
+                _add(eval_report.build_cycle_outcome_record(
+                    cycle_id=cid_steady, pass1_verdict="not_applicable", pass2_verdict="pass", acceptance="accepted",
+                ))
+
+            # Case 3: Cross-model where Codex has no USD and higher raw tokens (40k, 40s) vs Claude (20k, $1.20, 120s)
+            # Raw tokens MUST NOT be treated as unit-cost equivalent across different models!
+            for i in range(5):
+                cid_cx = f"xm_cx_{i}"
+                _add({
+                    "record_type": "run", "run_id": f"r_{cid_cx}", "cycle_id": cid_cx, "role": "builder",
+                    "engine": "codex", "model": "gpt-6.3-astra", "effort": "medium",
+                    "project_type": "cli-tool", "task_type": "bugfix", "complexity": "medium", "harness": "triad",
+                    "rc": 0, "status": "completed", "duration_sec": 40.0, "tokens": 40000,
+                })
+                _add(eval_report.build_cycle_outcome_record(
+                    cycle_id=cid_cx, pass1_verdict="not_applicable", pass2_verdict="pass", acceptance="accepted",
+                ))
+
+                cid_cl = f"xm_cl_{i}"
+                _add({
+                    "record_type": "run", "run_id": f"r_{cid_cl}", "cycle_id": cid_cl, "role": "builder",
+                    "engine": "claude", "model": "claude-opus-5-6", "effort": "medium",
+                    "project_type": "cli-tool", "task_type": "bugfix", "complexity": "medium", "harness": "triad",
+                    "rc": 0, "status": "completed", "duration_sec": 120.0, "tokens": 20000, "cost_usd": 1.20,
+                })
+                _add(eval_report.build_cycle_outcome_record(
+                    cycle_id=cid_cl, pass1_verdict="not_applicable", pass2_verdict="pass", acceptance="accepted",
+                ))
+
+            rep = eval_report.build_evaluation_report([ledger], min_samples=5, max_quality_drop=0.10)
+            by_key = {st["stratum"]["key"]: st for st in rep["strata"]}
+
+            # Verify Case 1: adaptive sonnet@low ($0.45 effective) beats opus@high ($3.50) despite 0.2 escalations
+            st1 = by_key["backend-api | feature | medium | triad"]
+            self.assertEqual(st1["recommendation"]["recommended_config"]["config_id"], "claude/claude-sonnet-5-6@low")
+            self.assertAlmostEqual(
+                st1["recommendation"]["recommended_config"]["effective_api_equivalent_cost_usd_per_accepted"],
+                0.45,
+                places=4,
+            )
+
+            # Verify Case 2: steady sonnet@medium ($0.5200/accepted) beats flaky sonnet@low ($5.00/9 = $0.5556/accepted)
+            st2 = by_key["backend-api | refactor | medium | triad"]
+            self.assertEqual(st2["recommendation"]["recommended_config"]["config_id"], "claude/claude-sonnet-5-6@medium")
+            cfgs2 = {c["config_id"]: c for c in st2["configs"]}
+            self.assertAlmostEqual(cfgs2["claude/claude-sonnet-5-6@low"]["effective_api_equivalent_cost_usd_per_accepted"], 5.0 / 9.0, places=4)
+            self.assertAlmostEqual(cfgs2["claude/claude-sonnet-5-6@medium"]["effective_api_equivalent_cost_usd_per_accepted"], 0.52, places=4)
+
+            # Verify Case 3: cross-model raw tokens skipped from ranking -> faster Codex wins on duration + limitation emitted
+            st3 = by_key["cli-tool | bugfix | medium | triad"]
+            self.assertTrue(st3["recommendation"]["cross_model_token_comparison_skipped"])
+            self.assertEqual(st3["recommendation"]["recommended_config"]["config_id"], "codex/gpt-6.3-astra@medium")
+            self.assertTrue(any("unit-cost equivalent" in x for x in st3["recommendation"]["limitations"]))
+
+            # Verify Case 4a: single-pass summarize_ledger tolerates malformed lines & deduplicates run_id
+            with ledger.open("a", encoding="utf-8") as fh:
+                fh.write("{malformed json line\n")
+                fh.write(json.dumps({
+                    "record_type": "run", "run_id": "r_exp_0_1", "cycle_id": "exp_0", "role": "builder",
+                    "engine": "claude", "model": "claude-opus-5-6", "effort": "high",
+                    "rc": 0, "status": "completed", "duration_sec": 180.0, "tokens": 50000, "cost_usd": 3.50,
+                }) + "\n")
+            s_fast = orchestrator.summarize_ledger(ledger)
+            self.assertEqual(s_fast["duplicate_run_ids_skipped"], 1)
+            self.assertEqual(s_fast["cycles_linked"], 40)
+
+            # Verify Case 4b: cycle_id inheritance via --state-file and TRIAD_CYCLE_ID env var
+            state_path = root / "state.json"
+            orchestrator.record_workflow_state(
+                state_path,
+                {"role": "builder", "engine": "claude", "run_id": "r_st1", "cycle_id": "cyc_state_42", "status": "completed", "rc": 0},
+            )
+            brief = root / "b.md"
+            brief.write_text("Verify pagination diff.\n", encoding="utf-8")
+            buf_st = io.StringIO()
+            with mock.patch("sys.stdout", buf_st):
+                rc_st = orchestrator.main([
+                    "reviewer", "--pass", "binary", "--workdir", str(root),
+                    "--profile", str(REPO_ROOT / "examples/generic-code-repo/profile.json"),
+                    "--prompt", str(brief), "--out-dir", str(root / "o_st"),
+                    "--state-file", str(state_path), "--dry-run",
+                ])
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(json.loads(buf_st.getvalue())["cycle_id"], "cyc_state_42")
+
+            # `triad cycle record` inherits cycle_id from TRIAD_CYCLE_ID env when --cycle-id is omitted
+            env_ledger = root / "env_ledger.jsonl"
+            with mock.patch.dict(os.environ, {"TRIAD_CYCLE_ID": "cyc_env_99"}, clear=False):
+                buf_env = io.StringIO()
+                with mock.patch("sys.stdout", buf_env):
+                    rc_env = orchestrator.main([
+                        "cycle", "record", "--ledger", str(env_ledger),
+                        "--pass2-verdict", "pass", "--acceptance", "accepted",
+                    ])
+            self.assertEqual(rc_env, 0)
+            self.assertEqual(json.loads(buf_env.getvalue())["cycle_id"], "cyc_env_99")
+
 
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:

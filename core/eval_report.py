@@ -277,23 +277,24 @@ def load_ledger_records(ledger_paths: list[pathlib.Path | str]) -> dict[str, Any
         if not p.exists():
             missing_files.append(p.name)
             continue
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                rec = json.loads(s)
-            except json.JSONDecodeError:
-                malformed_lines += 1
-                continue
-            if not isinstance(rec, dict):
-                malformed_lines += 1
-                continue
-            rtype = str(rec.get("record_type") or "run").strip().lower()
-            if rtype == "cycle_outcome":
-                outcomes.append(rec)
-            else:
-                raw_runs.append(rec)
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    malformed_lines += 1
+                    continue
+                if not isinstance(rec, dict):
+                    malformed_lines += 1
+                    continue
+                rtype = str(rec.get("record_type") or "run").strip().lower()
+                if rtype == "cycle_outcome":
+                    outcomes.append(rec)
+                else:
+                    raw_runs.append(rec)
 
     # Anti-double-counting: deduplicate run records sharing the same non-empty run_id
     # (keeping the latest occurrence while preserving original chronological position).
@@ -751,7 +752,8 @@ def _evaluate_stratum(
             d = c["outcome_detail"]
             blocked_breakdown[d] = blocked_breakdown.get(d, 0) + 1
 
-        resolved = len(succeeded) + len(failed)
+        resolved_items = succeeded + failed
+        resolved = len(resolved_items)
         acc_resolved = round(len(succeeded) / resolved, 4) if resolved > 0 else None
         acc_overall = round(len(succeeded) / n, 4) if n > 0 else None
         first_pass_cnt = sum(1 for c in succeeded if c["first_pass_succeeded"])
@@ -762,9 +764,20 @@ def _evaluate_stratum(
 
         acc_durs = [float(c["duration_sec"]["total"]) for c in succeeded]
         all_durs = [float(c["duration_sec"]["total"]) for c in items]
+        res_durs = [float(c["duration_sec"]["total"]) for c in resolved_items]
+        eff_dur_per_acc = (
+            round(sum(res_durs) / len(succeeded), 4) if succeeded else None
+        )
 
         acc_toks = [float(c["tokens"]["total"]) for c in succeeded if c["tokens"]["total"] is not None]
         acc_toks_full = sum(1 for c in succeeded if c["tokens"]["complete_coverage"])
+        res_toks_full = sum(1 for c in resolved_items if c["tokens"]["complete_coverage"])
+        res_toks_vals = [float(c["tokens"]["total"]) for c in resolved_items if c["tokens"]["total"] is not None]
+        eff_tok_per_acc = (
+            round(sum(res_toks_vals) / len(succeeded), 2)
+            if (succeeded and resolved > 0 and res_toks_full == resolved and len(res_toks_vals) == resolved)
+            else None
+        )
 
         acc_api_usd = [
             float(c["cost_accounting"]["api_equivalent_cost_usd"])
@@ -772,6 +785,17 @@ def _evaluate_stratum(
             if c["cost_accounting"]["api_equivalent_cost_usd"] is not None
         ]
         acc_api_full = sum(1 for c in succeeded if c["cost_accounting"]["api_equivalent_complete_coverage"])
+        res_api_full = sum(1 for c in resolved_items if c["cost_accounting"]["api_equivalent_complete_coverage"])
+        res_api_vals = [
+            float(c["cost_accounting"]["api_equivalent_cost_usd"])
+            for c in resolved_items
+            if c["cost_accounting"]["api_equivalent_cost_usd"] is not None
+        ]
+        eff_api_usd_per_acc = (
+            round(sum(res_api_vals) / len(succeeded), 6)
+            if (succeeded and resolved > 0 and res_api_full == resolved and len(res_api_vals) == resolved)
+            else None
+        )
         all_api_usd = [
             float(c["cost_accounting"]["api_equivalent_cost_usd"])
             for c in items
@@ -783,6 +807,16 @@ def _evaluate_stratum(
             for c in succeeded
             if c["cost_accounting"]["actual_billed_usd"] is not None
         ]
+        res_actual_vals = [
+            float(c["cost_accounting"]["actual_billed_usd"])
+            for c in resolved_items
+            if c["cost_accounting"]["actual_billed_usd"] is not None
+        ]
+        eff_actual_usd_per_acc = (
+            round(sum(res_actual_vals) / len(succeeded), 6)
+            if (succeeded and resolved > 0 and len(res_actual_vals) == resolved)
+            else None
+        )
         all_actual_usd = [
             float(c["cost_accounting"]["actual_billed_usd"])
             for c in items
@@ -834,18 +868,24 @@ def _evaluate_stratum(
                 "fallback_rate": round(fallback_cycles / n, 4),
                 "accepted_duration_sec": _stat_summary(acc_durs),
                 "all_cycles_duration_sec": _stat_summary(all_durs),
+                "effective_duration_sec_per_accepted": eff_dur_per_acc,
                 "accepted_tokens": {
                     **_stat_summary(acc_toks),
                     "full_coverage_cycles": acc_toks_full,
                     "accepted_cycles": len(succeeded),
                 },
+                "effective_tokens_per_accepted": eff_tok_per_acc,
+                "resolved_tokens_full_coverage_cycles": res_toks_full,
                 "accepted_api_equivalent_cost_usd": {
                     **_stat_summary(acc_api_usd),
                     "full_coverage_cycles": acc_api_full,
                     "accepted_cycles": len(succeeded),
                 },
+                "effective_api_equivalent_cost_usd_per_accepted": eff_api_usd_per_acc,
+                "resolved_api_equivalent_full_coverage_cycles": res_api_full,
                 "all_cycles_api_equivalent_cost_usd": _stat_summary(all_api_usd),
                 "accepted_actual_billed_usd": _stat_summary(acc_actual_usd),
+                "effective_actual_billed_usd_per_accepted": eff_actual_usd_per_acc,
                 "all_cycles_actual_billed_usd": _stat_summary(all_actual_usd),
                 "subscription_quota_by_provider_window": quota_buckets,
             }
@@ -937,35 +977,59 @@ def _evaluate_stratum(
                 if float(c["acceptance_rate_resolved"] or 0.0) >= quality_floor
             ]
 
-            all_have_full_usd = all(
-                c["accepted_api_equivalent_cost_usd"]["full_coverage_cycles"]
-                == c["accepted_api_equivalent_cost_usd"]["accepted_cycles"]
-                and c["accepted_api_equivalent_cost_usd"]["median"] is not None
-                for c in eligible
+            all_have_eff_actual_usd = all(
+                c["effective_actual_billed_usd_per_accepted"] is not None for c in eligible
             )
-            all_have_full_tok = all(
-                c["accepted_tokens"]["full_coverage_cycles"] == c["accepted_tokens"]["accepted_cycles"]
-                and c["accepted_tokens"]["median"] is not None
-                for c in eligible
+            all_have_eff_api_usd = all(
+                c["effective_api_equivalent_cost_usd_per_accepted"] is not None for c in eligible
             )
+            distinct_models = {(c["builder_engine"], c["builder_model"]) for c in eligible}
+            same_model_pool = len(distinct_models) == 1
+            all_have_eff_tok = all(
+                c["effective_tokens_per_accepted"] is not None for c in eligible
+            )
+            # Raw tokens are only unit-cost comparable across the SAME (engine, model).
+            use_token_ranking = same_model_pool and all_have_eff_tok
+            cross_model_token_skipped = (not same_model_pool) and (not all_have_eff_actual_usd) and (not all_have_eff_api_usd)
+            if cross_model_token_skipped:
+                limitations.append(
+                    "Eligible candidates span different engines/models without full USD billing coverage: "
+                    "raw token counts are NOT unit-cost equivalent across models and were excluded from ranking; "
+                    "compare per-provider subscription quota or actual billing alongside duration."
+                )
 
             def _rank_key(c: dict[str, Any]) -> tuple[Any, ...]:
-                # Within the quality tolerance band, prefer fewer escalations/retries,
-                # lower comparable end-to-end resource cost/duration, and higher acceptance rate.
-                usd_term = (
-                    float(c["accepted_api_equivalent_cost_usd"]["median"])
-                    if all_have_full_usd
+                # Within the quality tolerance band, rank by effective end-to-end resource spent
+                # per accepted task (resolved total / succeeded_count — pricing in retries, escalations,
+                # and wasted failed-cycle spend), using retries/escalations only as tie-breakers.
+                actual_usd_term = (
+                    float(c["effective_actual_billed_usd_per_accepted"])
+                    if all_have_eff_actual_usd
                     else 0.0
                 )
-                tok_term = float(c["accepted_tokens"]["median"]) if all_have_full_tok else 0.0
-                dur_term = float(c["accepted_duration_sec"]["median"] or 0.0)
+                api_usd_term = (
+                    float(c["effective_api_equivalent_cost_usd_per_accepted"])
+                    if (all_have_eff_api_usd and not all_have_eff_actual_usd)
+                    else 0.0
+                )
+                tok_term = (
+                    float(c["effective_tokens_per_accepted"])
+                    if (use_token_ranking and not all_have_eff_actual_usd and not all_have_eff_api_usd)
+                    else 0.0
+                )
+                dur_term = float(
+                    c["effective_duration_sec_per_accepted"]
+                    if c["effective_duration_sec_per_accepted"] is not None
+                    else (c["accepted_duration_sec"]["median"] or 0.0)
+                )
                 return (
-                    round(float(c["avg_escalations"]), 3),
-                    round(float(c["avg_builder_retries"]), 3),
-                    round(usd_term, 4),
-                    round(tok_term, 1),
+                    round(actual_usd_term, 6),
+                    round(api_usd_term, 6),
+                    round(tok_term, 2),
                     round(dur_term, 2),
                     -float(c["acceptance_rate_resolved"] or 0.0),
+                    round(float(c["avg_escalations"]), 3),
+                    round(float(c["avg_builder_retries"]), 3),
                     -int(c["resolved_non_blocked_count"]),
                 )
 
@@ -981,15 +1045,19 @@ def _evaluate_stratum(
                     len(qualified) >= 2
                     and winner["resolved_non_blocked_count"] >= directional_samples
                     and not partial_tok
+                    and not cross_model_token_skipped
                 )
                 else "preliminary"
             )
-            basis_parts = ["quality_gate", "escalations", "retries"]
-            if all_have_full_usd:
-                basis_parts.append("median_accepted_api_equiv_usd")
-            if all_have_full_tok:
-                basis_parts.append("median_accepted_tokens")
-            basis_parts.append("median_accepted_duration_sec")
+            basis_parts = ["quality_gate"]
+            if all_have_eff_actual_usd:
+                basis_parts.append("effective_actual_billed_usd_per_accepted")
+            elif all_have_eff_api_usd:
+                basis_parts.append("effective_api_equiv_usd_per_accepted")
+            elif use_token_ranking:
+                basis_parts.append("effective_same_model_tokens_per_accepted")
+            basis_parts.append("effective_duration_sec_per_accepted")
+            basis_parts.append("tiebreak_acceptance_escalations_retries")
 
             recommendation = {
                 "advisory_only": True,
@@ -999,6 +1067,7 @@ def _evaluate_stratum(
                 "min_samples_required": min_samples,
                 "max_quality_drop": max_quality_drop,
                 "ranking_basis": basis_parts,
+                "cross_model_token_comparison_skipped": cross_model_token_skipped,
                 "recommended_config": {
                     "config_id": winner["config_id"],
                     "builder_engine": winner["builder_engine"],
@@ -1011,6 +1080,10 @@ def _evaluate_stratum(
                     "first_pass_acceptance_rate": winner["first_pass_acceptance_rate"],
                     "avg_builder_retries": winner["avg_builder_retries"],
                     "avg_escalations": winner["avg_escalations"],
+                    "effective_duration_sec_per_accepted": winner["effective_duration_sec_per_accepted"],
+                    "effective_tokens_per_accepted": winner["effective_tokens_per_accepted"],
+                    "effective_api_equivalent_cost_usd_per_accepted": winner["effective_api_equivalent_cost_usd_per_accepted"],
+                    "effective_actual_billed_usd_per_accepted": winner["effective_actual_billed_usd_per_accepted"],
                     "median_accepted_duration_sec": winner["accepted_duration_sec"]["median"],
                     "median_accepted_tokens": winner["accepted_tokens"]["median"],
                     "median_accepted_api_equivalent_cost_usd": winner["accepted_api_equivalent_cost_usd"]["median"],
@@ -1019,8 +1092,8 @@ def _evaluate_stratum(
                 "reason": (
                     f"{winner['config_id']} met quality floor (>= {quality_floor:.1%}; observed "
                     f"{float(winner['acceptance_rate_resolved'] or 0.0):.1%} over "
-                    f"n={winner['resolved_non_blocked_count']} resolved cycles) with lowest end-to-end "
-                    f"retries/escalations/resource footprint among {len(eligible)} eligible candidate(s)."
+                    f"n={winner['resolved_non_blocked_count']} resolved cycles) with lowest effective "
+                    f"end-to-end resource footprint per accepted task among {len(eligible)} eligible candidate(s)."
                 ),
                 "limitations": limitations,
             }
@@ -1207,6 +1280,95 @@ def build_evaluation_report(
     }
 
 
+def summarize_ledger_fast(ledger_path: pathlib.Path | str) -> dict[str, Any]:
+    """Single-pass JSONL ledger summary with deduplication and lightweight cycle outcome counts."""
+    p = pathlib.Path(ledger_path)
+    if not p.exists():
+        return {
+            "runs": 0,
+            "total_cost_usd": 0.0,
+            "total_api_equivalent_cost_usd": 0.0,
+            "total_tokens": 0,
+            "total_codex_tokens": 0,
+            "by_role": {},
+            "cycles_linked": 0,
+            "cycle_outcomes_recorded": 0,
+            "outcome_counts": {"succeeded": 0, "incomplete": 0, "failed": 0, "blocked": 0},
+            "duplicate_run_ids_skipped": 0,
+            "cost_basis_note": COST_ACCOUNTING_DISCLAIMER,
+        }
+
+    loaded = load_ledger_records([p])
+    runs_list: list[dict[str, Any]] = loaded["runs"]
+    outcomes_list: list[dict[str, Any]] = loaded["outcomes"]
+
+    total_cost = 0.0
+    total_tokens = 0
+    by_role: dict[str, dict[str, Any]] = {}
+    last_run_by_cycle: dict[str, dict[str, Any]] = {}
+    cycle_ids: set[str] = set()
+
+    for rec in runs_list:
+        role = str(rec.get("role", "unknown"))
+        bucket = by_role.setdefault(role, {"runs": 0, "cost_usd": 0.0, "tokens": 0, "duration_sec": 0.0})
+        bucket["runs"] += 1
+        c = _extract_api_equiv_cost(rec) or 0.0
+        tok = _extract_tokens(rec) or 0
+        dur = _finite_float(rec.get("duration_sec")) or 0.0
+        bucket["cost_usd"] = round(bucket["cost_usd"] + c, 6)
+        bucket["tokens"] += tok
+        bucket["duration_sec"] = round(bucket["duration_sec"] + dur, 2)
+        total_cost += c
+        total_tokens += tok
+        cid = str(rec.get("cycle_id") or "").strip()
+        if cid:
+            cycle_ids.add(cid)
+            last_run_by_cycle[cid] = rec
+
+    latest_outcome_by_cycle: dict[str, dict[str, Any]] = {}
+    for ev in outcomes_list:
+        cid = str(ev.get("cycle_id") or "").strip()
+        if cid:
+            cycle_ids.add(cid)
+            latest_outcome_by_cycle[cid] = ev
+
+    outcome_counts = {"succeeded": 0, "incomplete": 0, "failed": 0, "blocked": 0}
+    for cid in cycle_ids:
+        out_ev = latest_outcome_by_cycle.get(cid)
+        if out_ev is not None:
+            acc = str(out_ev.get("acceptance") or "incomplete").strip().lower()
+            if acc == "accepted":
+                cat = "succeeded"
+            elif acc == "failed":
+                cat = "failed"
+            elif acc in BLOCKED_STATUSES:
+                cat = "blocked"
+            else:
+                cat = "incomplete"
+        else:
+            last_r = last_run_by_cycle.get(cid)
+            if last_r is None:
+                cat = "incomplete"
+            else:
+                rcat, _, _ = classify_run_outcome(last_r)
+                cat = rcat if rcat in ("blocked", "failed") else "incomplete"
+        outcome_counts[cat] = outcome_counts.get(cat, 0) + 1
+
+    return {
+        "runs": len(runs_list),
+        "total_cost_usd": round(total_cost, 6),
+        "total_api_equivalent_cost_usd": round(total_cost, 6),
+        "total_tokens": total_tokens,
+        "total_codex_tokens": total_tokens,
+        "by_role": by_role,
+        "cycles_linked": len(cycle_ids),
+        "cycle_outcomes_recorded": len(outcomes_list),
+        "outcome_counts": outcome_counts,
+        "duplicate_run_ids_skipped": loaded["duplicate_run_ids_skipped"],
+        "cost_basis_note": COST_ACCOUNTING_DISCLAIMER,
+    }
+
+
 def _fmt_pct(val: float | None) -> str:
     return "n/a" if val is None else f"{val * 100:.1f}%"
 
@@ -1302,7 +1464,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append("")
             lines.append(
                 "| Builder Config | n | Succ | Inc | Fail | Blk | Accept (Resolved) | 1st-Pass | "
-                "Avg Retries | Avg Esc | Med Dur (Accepted) | Med Tokens (Accepted) | Med API-Equiv USD (Accepted) |"
+                "Avg Retries | Avg Esc | Eff Dur/Acc | Eff Tokens/Acc | Eff API-USD/Acc |"
             )
             lines.append(
                 "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
@@ -1313,9 +1475,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                     f"{c['incomplete_count']} | {c['failed_count']} | {c['blocked_count']} | "
                     f"{_fmt_pct(c['acceptance_rate_resolved'])} | {_fmt_pct(c['first_pass_acceptance_rate'])} | "
                     f"{c['avg_builder_retries']:.2f} | {c['avg_escalations']:.2f} | "
-                    f"{_fmt_num(c['accepted_duration_sec']['median'], suffix='s', decimals=1)} | "
-                    f"{_fmt_int(c['accepted_tokens']['median'])} | "
-                    f"{_fmt_num(c['accepted_api_equivalent_cost_usd']['median'], prefix='$', decimals=4)} |"
+                    f"{_fmt_num(c['effective_duration_sec_per_accepted'], suffix='s', decimals=1)} | "
+                    f"{_fmt_int(c['effective_tokens_per_accepted'])} | "
+                    f"{_fmt_num(c['effective_api_equivalent_cost_usd_per_accepted'], prefix='$', decimals=4)} |"
                 )
             lines.append("")
             rcfg = rec.get("recommended_config")

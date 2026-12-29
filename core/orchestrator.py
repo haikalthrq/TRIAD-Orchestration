@@ -2153,15 +2153,39 @@ def append_ledger(ledger_path: pathlib.Path, entry: dict[str, Any]) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _resolve_cycle_id(
+    args: argparse.Namespace,
+    state_file: pathlib.Path | None = None,
+) -> str:
+    """Resolve cycle_id with precedence: explicit --cycle-id > TRIAD_CYCLE_ID env > --state-file."""
+    explicit = str(getattr(args, "cycle_id", "") or "").strip()
+    if explicit:
+        return explicit
+    env_cid = str(os.environ.get("TRIAD_CYCLE_ID", "") or "").strip()
+    if env_cid:
+        return env_cid
+    if state_file and state_file.exists():
+        try:
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                st_cid = str(loaded.get("cycle_id") or "").strip()
+                if st_cid:
+                    return st_cid
+        except (OSError, json.JSONDecodeError):
+            pass
+    return ""
+
+
 def _extract_cycle_telemetry_fields(
     args: argparse.Namespace,
     prof: dict[str, Any],
     *,
     default_complexity: str | None = None,
+    state_file: pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Build optional cross-cycle linkage and stratification fields from CLI flags + profile."""
+    """Build optional cross-cycle linkage and stratification fields from CLI flags + env/state + profile."""
     fields: dict[str, Any] = {"record_type": "run"}
-    cycle_id = str(getattr(args, "cycle_id", "") or "").strip()
+    cycle_id = _resolve_cycle_id(args, state_file=state_file)
     task_id = str(getattr(args, "task_id", "") or "").strip()
     project_type = str(getattr(args, "project_type", "") or "").strip()
     if not project_type and (cycle_id or task_id):
@@ -2243,55 +2267,8 @@ def inspect_reviewer_ledger_budget(
 
 
 def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
-    if not ledger_path.exists():
-        return {
-            "runs": 0,
-            "total_cost_usd": 0.0,
-            "total_tokens": 0,
-            "total_codex_tokens": 0,
-            "by_role": {},
-            "cycles_linked": 0,
-            "cycle_outcomes_recorded": 0,
-            "cost_basis_note": _eval_report.COST_ACCOUNTING_DISCLAIMER,
-        }
-    runs = 0
-    total_cost = 0.0
-    total_tokens = 0
-    by_role: dict[str, dict[str, Any]] = {}
-    cycle_outcomes_recorded = 0
-    for line in ledger_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if str(rec.get("record_type") or "run").strip().lower() == "cycle_outcome":
-            cycle_outcomes_recorded += 1
-            continue
-        runs += 1
-        role = str(rec.get("role", "unknown"))
-        bucket = by_role.setdefault(role, {"runs": 0, "cost_usd": 0.0, "tokens": 0, "duration_sec": 0.0})
-        bucket["runs"] += 1
-        c = float(rec.get("cost_usd") or 0.0)
-        tok = int(rec.get("tokens") or 0)
-        dur = float(rec.get("duration_sec") or 0.0)
-        bucket["cost_usd"] = round(bucket["cost_usd"] + c, 6)
-        bucket["tokens"] += tok
-        bucket["duration_sec"] = round(bucket["duration_sec"] + dur, 2)
-        total_cost += c
-        total_tokens += tok
-
-    eval_preview = _eval_report.build_evaluation_report([ledger_path], min_samples=1)
-    return {
-        "runs": runs,
-        "total_cost_usd": round(total_cost, 6),
-        "total_api_equivalent_cost_usd": round(total_cost, 6),
-        "total_tokens": total_tokens,
-        "total_codex_tokens": total_tokens,
-        "by_role": by_role,
-        "cycles_linked": eval_preview["summary"]["total_cycles"],
-        "cycle_outcomes_recorded": cycle_outcomes_recorded,
-        "outcome_counts": eval_preview["summary"]["outcome_counts"],
-        "cost_basis_note": _eval_report.COST_ACCOUNTING_DISCLAIMER,
-    }
+    """Single-pass JSONL ledger summary (delegates to eval_report.summarize_ledger_fast)."""
+    return _eval_report.summarize_ledger_fast(ledger_path)
 
 
 def _coerce_bytes(data: bytes | str | None) -> bytes:
@@ -2443,9 +2420,11 @@ def record_workflow_state(state_path: pathlib.Path, summary: dict[str, Any]) -> 
         }
     )
 
+    cycle_id_val = str(summary.get("cycle_id") or state.get("cycle_id") or "").strip() or None
     new_state = {
         "schema_version": 1,
         "updated_at_utc": now_utc,
+        **({"cycle_id": cycle_id_val} if cycle_id_val else {}),
         "workdir": art.get("workdir") or state.get("workdir"),
         "git_root": art.get("git_root") or state.get("git_root"),
         "last_run": stage_entry,
@@ -2768,6 +2747,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         args,
         effective_prof,
         default_complexity=routing_tier,
+        state_file=state_file,
     )
     telemetry_plan_extra = {k: v for k, v in telemetry_fields.items() if k != "record_type"}
 
@@ -3048,7 +3028,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     max_images = int(rcfg.get("max_images", 8))
 
     role_key = f"reviewer-{args.pass_kind}"
-    cycle_id_val = str(getattr(args, "cycle_id", "") or "").strip()
+    state_file_early = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
+    cycle_id_val = _resolve_cycle_id(args, state_file=state_file_early)
     ledger_path = pathlib.Path(args.ledger) if args.ledger else None
     ledger_stats = inspect_reviewer_ledger_budget(ledger_path, role_key, cycle_id=cycle_id_val or None)
 
@@ -3220,6 +3201,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         args,
         effective_prof,
         default_complexity=routing_tier,
+        state_file=state_file,
     )
     telemetry_plan_extra = {k: v for k, v in telemetry_fields.items() if k != "record_type"}
 
@@ -3683,6 +3665,10 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
 def _cmd_cycle(args: argparse.Namespace) -> int:
     action = getattr(args, "cycle_action", None)
     if action == "record":
+        state_path = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
+        resolved_cid = _resolve_cycle_id(args, state_file=state_path)
+        if not resolved_cid:
+            raise ValueError("cycle_id is required (pass --cycle-id, set TRIAD_CYCLE_ID, or pass --state-file containing cycle_id)")
         quota_deltas: list[dict[str, Any]] = []
         if getattr(args, "quota_provider", None) and getattr(args, "quota_window", None):
             unmeasured = bool(getattr(args, "quota_unmeasured", False))
@@ -3697,7 +3683,7 @@ def _cmd_cycle(args: argparse.Namespace) -> int:
                 }
             )
         rec = _eval_report.build_cycle_outcome_record(
-            cycle_id=args.cycle_id,
+            cycle_id=resolved_cid,
             task_id=args.task_id,
             project_type=args.project_type,
             task_type=args.task_type,
@@ -3961,7 +3947,8 @@ def main(argv: list[str] | None = None) -> int:
 
     pcyc_rec = pcyc_sub.add_parser("record", help="Append an explicit cycle_outcome record linking Pass 1/Pass 2 verdicts and final acceptance")
     pcyc_rec.add_argument("--ledger", required=True, help="Path to JSONL telemetry ledger")
-    pcyc_rec.add_argument("--cycle-id", required=True, help="Shared cycle identifier matching Builder/Reviewer runs")
+    pcyc_rec.add_argument("--cycle-id", default="", help="Shared cycle identifier (or inherit from TRIAD_CYCLE_ID env / --state-file)")
+    pcyc_rec.add_argument("--state-file", default=None, help="Optional workflow state JSON to inherit cycle_id from when --cycle-id is omitted")
     pcyc_rec.add_argument("--task-id", default=None, help="Optional logical task identifier")
     pcyc_rec.add_argument("--project-type", default=None, help="Optional project domain tag")
     pcyc_rec.add_argument("--task-type", default=None, help="Optional task category tag")
