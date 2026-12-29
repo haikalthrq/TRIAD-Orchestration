@@ -3522,6 +3522,146 @@ class TestPerPassReviewerAndTierEffortRouting(unittest.TestCase):
         )
         self.assertEqual(fb_model, orchestrator.DEFAULT_ENGINE_MODELS["claude"])
 
+    def test_resolve_executable_prefers_windows_native_codex_exe(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            npm_dir = pathlib.Path(td) / "npm"
+            codex_cmd = npm_dir / "codex.cmd"
+            native_exe = (
+                npm_dir
+                / "node_modules"
+                / "@openai"
+                / "codex"
+                / "node_modules"
+                / "@openai"
+                / "codex-win32-x64"
+                / "vendor"
+                / "x86_64-pc-windows-msvc"
+                / "bin"
+                / "codex.exe"
+            )
+            native_exe.parent.mkdir(parents=True)
+            codex_cmd.write_text("@echo off\n", encoding="utf-8")
+            native_exe.write_text("", encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ, {"APPDATA": td}, clear=False),
+                mock.patch.object(orchestrator.platform, "system", return_value="Windows"),
+                mock.patch.object(orchestrator.platform, "machine", return_value="AMD64"),
+                mock.patch.object(orchestrator.shutil, "which", return_value=str(codex_cmd)),
+            ):
+                self.assertEqual(orchestrator.resolve_executable("codex"), str(native_exe))
+
+            with (
+                mock.patch.dict(os.environ, {"APPDATA": td}, clear=False),
+                mock.patch.object(orchestrator.platform, "system", return_value="Windows"),
+                mock.patch.object(orchestrator.platform, "machine", return_value="AMD64"),
+                mock.patch.object(orchestrator.shutil, "which", return_value=None),
+            ):
+                self.assertEqual(orchestrator.resolve_executable("codex"), str(native_exe))
+
+            native_exe.unlink()
+            with (
+                mock.patch.dict(os.environ, {"APPDATA": td}, clear=False),
+                mock.patch.object(orchestrator.platform, "system", return_value="Windows"),
+                mock.patch.object(orchestrator.shutil, "which", return_value=str(codex_cmd)),
+            ):
+                self.assertEqual(orchestrator.resolve_executable("codex"), str(codex_cmd))
+
+    def test_codex_builder_inline_mcp_overrides_and_approval_mode(self) -> None:
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            mcp_json = root / "studio_mcp.json"
+            mcp_json.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "Demo_Studio": {
+                                "command": "cmd.exe",
+                                "args": ["/c", "echo studio"],
+                                "cwd": str(root),
+                                "env": {"DEMO_FLAG": "1"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cmd = orchestrator.build_codex_builder_command(
+                model="gpt-6.3-astra",
+                effort="high",
+                workdir=str(root),
+                out_md=str(root / "out.md"),
+                ignore_user_config=True,
+                ephemeral=True,
+                is_windows=True,
+                codex_exe="codex.exe",
+                mcp_config=str(mcp_json),
+                allowed_tools=[
+                    "Read",
+                    "mcp__Demo_Studio__execute_luau",
+                    "mcp__Demo_Studio__save_place",
+                    "mcp__Demo_Studio__blocked_tool",
+                ],
+                disallowed_tools=["mcp__Demo_Studio__blocked_tool"],
+                auto_approve_mcp_tools=True,
+            )
+            self.assertIn("--ignore-user-config", cmd)
+            self.assertIn('mcp_servers.Demo_Studio.command="cmd.exe"', cmd)
+            self.assertIn('mcp_servers.Demo_Studio.args=["/c", "echo studio"]', cmd)
+            self.assertIn('mcp_servers.Demo_Studio.env.DEMO_FLAG="1"', cmd)
+            self.assertIn('mcp_servers.Demo_Studio.enabled_tools=["execute_luau", "save_place"]', cmd)
+            self.assertIn('mcp_servers.Demo_Studio.tools.execute_luau.approval_mode="approve"', cmd)
+            self.assertIn('mcp_servers.Demo_Studio.tools.save_place.approval_mode="approve"', cmd)
+            self.assertFalse(any("blocked_tool" in item for item in cmd))
+
+            # Verify dry-run builder keeps --ignore-user-config ON when inline MCP is injected
+            prof_path = root / "profile.json"
+            prof_path.write_text(
+                json.dumps(
+                    {
+                        "name": "codex-mcp-test",
+                        "builder": {
+                            "engine": "codex",
+                            "default_model": "gpt-6.3-astra",
+                            "effort_range": ["medium", "high"],
+                            "strict_mcp": True,
+                            "mcp_config": "studio_mcp.json",
+                            "allowed_tools": ["mcp__Demo_Studio__execute_luau"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prompt_path = root / "brief.md"
+            prompt_path.write_text("Fix geometry in Demo_Studio.", encoding="utf-8")
+            with mock.patch.object(orchestrator, "resolve_executable", return_value="codex.exe"):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = orchestrator.main(
+                        [
+                            "builder",
+                            "--profile",
+                            str(prof_path),
+                            "--workdir",
+                            str(root),
+                            "--prompt",
+                            str(prompt_path),
+                            "--out-dir",
+                            str(root / "out"),
+                            "--dry-run",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            plan = json.loads(buf.getvalue())
+            self.assertTrue(plan["ignore_user_config"])
+            self.assertTrue(plan["codex_mcp_inline"])
+            self.assertIn('mcp_servers.Demo_Studio.tools.execute_luau.approval_mode="approve"', plan["command"])
+
 
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
