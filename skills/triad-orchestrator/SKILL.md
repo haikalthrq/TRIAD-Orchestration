@@ -5,6 +5,8 @@ description: "Orchestrate an autonomous or directed Builder CLI and isolated Ind
 
 # TRIAD-Orchestrator Skill
 
+For Windows Codex runs, configure `codex_wsl_distro` / `TRIAD_CODEX_WSL_DISTRO`; use `triad doctor --wsl <distro>` to check the toolchain. Use `triad parallel-builders --manifest <json>` for concurrent tasks with disjoint file ownership.
+
 Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude Code, Codex, OMP, or any host agent) coordinating a separate **Builder CLI** and **Independent Reviewer CLI** (`--engine claude | codex | agy | omp`) on any repository.
 
 > **CLI invocation from any repository:** Install once with `python core/install_global.py` (verify with `triad doctor`), then invoke `triad init`, `triad builder`, `triad reviewer`, `triad diff-guard`, `triad contact-sheet`, `triad ledger`, `triad cycle`, and `triad eval` directly from any repo; otherwise run `python "$TRIAD_HOME/core/orchestrator.py"` (or `python core/orchestrator.py` inside the TRIAD repo itself).
@@ -27,6 +29,7 @@ Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude C
 3. **Run Builder via `triad builder --tier auto` (`--engine claude | codex | agy | omp`):**
    - Defaults to `claude` (`--strict-mcp-config`, `--no-chrome`, `--disable-slash-commands`, `--disallowedTools`; pass `--disable-user-hooks` or set `builder.disable_user_hooks: true` if user hooks in `~/.claude/settings.json` conflict with stripped MCPs).
    - Also supports `codex` (`-s workspace-write`), `agy` (`--mode accept-edits --sandbox`, native or Windows→WSL via `agy_wsl_distro` / `TRIAD_AGY_WSL_DISTRO`), and `omp` (`-p --mode json --no-tools --tools read,edit,write,bash,grep,glob --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-session`).
+   - On Windows, Codex can run through `codex_wsl_distro` / `TRIAD_CODEX_WSL_DISTRO` (or `--codex-wsl-distro`); WSL timeout cleanup is scoped to the run's `TRIAD_RUN_ID`. For disjoint multi-file work, use `triad parallel-builders --manifest <json>`; inspect the environment with `triad doctor --wsl <distro>`.
    - Supports adaptive `--effort` (`low`/`medium`/`high`/`xhigh`/`max` with bilingual EN/ID + negation-aware classification, 3-tier ranges like `["high", "max"]`, and safe `medium` fallback on ambiguous non-trivial briefs), mandatory `effort = low` for zero-taste mechanical edits across any model/engine, opt-in `--guidance-mode directed` anti-loop execution (`900s` default timeout vs `1800s` autonomous / `900s` Reviewer with graceful shutdown & partial log capture), persistent `--state-file` checkpoints (`triad status`), cross-engine-safe `models_by_tier` routing, and named Executor sub-modes (`--mode playtest`) with no artificial USD hard cap.
    - Maintain strict single-writer exclusivity: never mutate the target workspace/tool from the Orchestrator while Builder owns execution.
 4. **Capture Neutral Evidence & 1-Turn Contact Sheet (Visual Tasks Only):**

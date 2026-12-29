@@ -19,6 +19,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import sys
 from typing import Any
 
@@ -419,11 +420,54 @@ def _detect_engine_binary(orch_mod: Any, name: str, env_override: str) -> str | 
     return shutil.which(resolved)
 
 
+WSL_RECOMMENDED_TOOLS = ("codex", "python3", "git", "rg", "perl", "jq", "patch")
+
+
+def check_wsl_toolchain(distro: str, *, required_tools: tuple[str, ...] = WSL_RECOMMENDED_TOOLS,
+                        check_perlio: bool = True, runner: Any = None) -> dict[str, Any]:
+    run = runner or subprocess.run
+    lines = ['export PATH="$HOME/.gemini/bin:$HOME/.local/bin:$PATH"']
+    for tool in required_tools:
+        safe = str(tool).replace("'", "")
+        lines.append(f"p=$(command -v '{safe}' 2>/dev/null || true); if [ -n \"$p\" ]; then printf 'TOOL:{safe}:%s\\n' \"$p\"; else printf 'TOOL:{safe}:MISSING\\n'; fi")
+    if check_perlio:
+        lines.append("perl -MPerlIO -e 'print \"PERLIO:OK\\n\"' 2>/dev/null || echo 'PERLIO:MISSING'")
+    try:
+        res = run(["wsl", "-d", str(distro), "-e", "bash", "-lc", "\n".join(lines)], timeout=15,
+                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        output = str(getattr(res, "stdout", "") or "")
+        tools: dict[str, str | None] = {}
+        for line in output.splitlines():
+            m = re.fullmatch(r"TOOL:([^:]+):(.*)", line.strip())
+            if m:
+                tools[m.group(1)] = None if m.group(2) == "MISSING" else m.group(2)
+        perlio = "PERLIO:OK" in output
+        missing = [name for name in required_tools if tools.get(name) is None]
+        if check_perlio and not perlio:
+            missing.append("PerlIO")
+        available = bool(tools) and int(getattr(res, "returncode", 1)) == 0
+        if not available:
+            error = (str(getattr(res, "stderr", "") or "") or output or f"WSL distro '{distro}' unavailable").strip()[:300]
+            return {"distro": str(distro), "tools": tools, "perlio": perlio, "missing": [],
+                    "available": False, "ok": False, "install_hint": None, "error": error}
+        packages = {"python3": "python3", "git": "git", "rg": "ripgrep", "perl": "perl", "jq": "jq", "patch": "patch"}
+        apt = list(dict.fromkeys(packages[name] for name in missing if name in packages))
+        if "PerlIO" in missing and "perl" not in apt:
+            apt.append("perl")
+        return {"distro": str(distro), "tools": tools, "perlio": perlio, "missing": missing,
+                "available": available, "ok": available and not missing,
+                "install_hint": ("sudo apt-get update && sudo apt-get install -y " + " ".join(apt)) if apt else None}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"distro": str(distro), "tools": {}, "perlio": False, "missing": [],
+                "available": False, "ok": False, "install_hint": None, "error": str(exc)}
+
+
 def doctor_report(
     *,
     workdir: pathlib.Path | None = None,
     home: pathlib.Path | None = None,
     triad_root: pathlib.Path | None = None,
+    wsl_distro: str | None = None,
 ) -> dict[str, Any]:
     """Read-only diagnostic report for global TRIAD CLI, profile resolution, engines, and skills."""
     try:
@@ -458,7 +502,7 @@ def doctor_report(
     ):
         binaries[name] = _detect_engine_binary(_orch, name, env_var)
 
-    return {
+    report = {
         "triad_root": str(resolved_root),
         "triad_root_exists": (resolved_root / "core" / "orchestrator.py").is_file(),
         "workdir": str(resolved_cwd),
@@ -469,6 +513,9 @@ def doctor_report(
         "binaries": binaries,
         "skills": skills_status,
     }
+    if wsl_distro is not None:
+        report["wsl"] = check_wsl_toolchain(wsl_distro)
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:

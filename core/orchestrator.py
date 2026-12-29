@@ -14,7 +14,11 @@ import argparse
 import ctypes
 import dataclasses
 import datetime as dt
+import fnmatch
 import hashlib
+import concurrent.futures
+import shlex
+import threading
 import json
 import os
 import pathlib
@@ -27,6 +31,9 @@ import tempfile
 import time
 import uuid
 from typing import Any
+
+_LEDGER_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
 
 try:
     from core import auto_profile as _auto_profile
@@ -938,6 +945,7 @@ def capture_artifact_identity(
 def _capture_workspace_fingerprint(
     workdir: str | pathlib.Path,
     exclude_paths: list[pathlib.Path] | None = None,
+    *, include_ignored: bool = False,
 ) -> dict[str, Any]:
     """Capture lightweight pre/post workspace state to detect unauthorized mutations by a Reviewer."""
     wd = pathlib.Path(workdir).expanduser().resolve()
@@ -948,7 +956,10 @@ def _capture_workspace_fingerprint(
         raw_head = _run_git_bytes_safe(git_root, "rev-parse", "HEAD")
         head_str = raw_head.decode("utf-8", errors="ignore").strip() if raw_head else ""
         if re.fullmatch(r"[0-9a-fA-F]{40}", head_str):
-            raw_st = _run_git_bytes_safe(git_root, "status", "--porcelain=v1", "-uall", "-z")
+            status_args = ["status", "--porcelain=v1", "-uall", "-z"]
+            if include_ignored:
+                status_args.append("--ignored=matching")
+            raw_st = _run_git_bytes_safe(git_root, *status_args)
             entries: dict[str, tuple[str, int | None, str | None]] = {}
             if raw_st:
                 tokens = raw_st.split(b"\x00")
@@ -961,6 +972,8 @@ def _capture_workspace_fingerprint(
                     if len(rec) < 4:
                         continue
                     xy = rec[:2]
+                    if xy == "!!" and not include_ignored:
+                        continue
                     rel = rec[3:].replace("\\", "/")
                     orig: str | None = None
                     if ("R" in xy or "C" in xy) and i < len(tokens):
@@ -971,6 +984,20 @@ def _capture_workspace_fingerprint(
                             continue
                         fp = (git_root / cand_rel).resolve()
                         if _is_under_any(fp, excludes):
+                            continue
+                        if xy == "!!" and include_ignored and fp.is_dir():
+                            for root_s, dirs, files in os.walk(fp):
+                                root_p = pathlib.Path(root_s)
+                                dirs[:] = [d for d in dirs if not _is_under_any(root_p / d, excludes)]
+                                for fn in files:
+                                    child = root_p / fn
+                                    if _is_under_any(child, excludes):
+                                        continue
+                                    child_rel = child.relative_to(git_root).as_posix()
+                                    try:
+                                        entries[child_rel] = (xy, child.stat().st_size, _sha256_file(child))
+                                    except OSError:
+                                        entries[child_rel] = (xy, None, None)
                             continue
                         if fp.exists() and fp.is_file():
                             entries[cand_rel] = (xy, fp.stat().st_size, _sha256_file(fp))
@@ -1754,9 +1781,14 @@ def build_codex_command(
     ephemeral: bool = True,
     is_windows: bool | None = None,
     codex_exe: str | None = None,
+    wsl_distro: str | None = None,
+    wsl_cwd: str | None = None,
+    skip_git_repo_check: bool = False,
+    run_id: str | None = None,
 ) -> list[str]:
     imgs = validate_reviewer_images(pass_kind, images, max_images)
-    exe = codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE")
+    use_wsl = bool(wsl_distro)
+    exe = _resolve_wsl_codex_exe(codex_exe) if use_wsl else (codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE"))
     win = (platform.system() == "Windows") if is_windows is None else is_windows
     cmd = [
         exe,
@@ -1769,7 +1801,9 @@ def build_codex_command(
         "-c",
         'approval_policy="never"',
     ]
-    if win:
+    if skip_git_repo_check:
+        cmd.insert(2, "--skip-git-repo-check")
+    if win and not use_wsl:
         cmd += ["-c", 'windows.sandbox="unelevated"']
     cmd += [
         "-s",
@@ -1779,14 +1813,14 @@ def build_codex_command(
         cmd.append("--ephemeral")
     cmd += [
         "-C",
-        workdir,
+        _to_wsl_abs_path(workdir) if use_wsl else workdir,
         "-o",
-        out_md,
+        _to_wsl_abs_path(out_md) if use_wsl else out_md,
     ]
     for img in imgs:
-        cmd += ["-i", img]
+        cmd += ["-i", _to_wsl_abs_path(img) if use_wsl else img]
     cmd.append("-")
-    return cmd
+    return wrap_wsl_command(cmd, wsl_distro=str(wsl_distro), wsl_cwd=wsl_cwd or workdir, run_id=run_id) if use_wsl else cmd
 
 
 def _toml_key(segment: str) -> str:
@@ -1906,11 +1940,18 @@ def build_codex_builder_command(
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
     auto_approve_mcp_tools: bool = True,
+    wsl_distro: str | None = None,
+    wsl_cwd: str | None = None,
+    skip_git_repo_check: bool = False,
+    run_id: str | None = None,
 ) -> list[str]:
     """Build writable Codex CLI Builder command (`-s workspace-write`)."""
-    exe = codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE")
+    use_wsl = bool(wsl_distro)
+    exe = _resolve_wsl_codex_exe(codex_exe) if use_wsl else (codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE"))
     win = (platform.system() == "Windows") if is_windows is None else is_windows
     cmd = [exe, "exec"]
+    if skip_git_repo_check:
+        cmd.append("--skip-git-repo-check")
     if ignore_user_config:
         cmd.append("--ignore-user-config")
     cmd += [
@@ -1921,7 +1962,7 @@ def build_codex_builder_command(
         "-c",
         'approval_policy="never"',
     ]
-    if win:
+    if win and not use_wsl:
         cmd += ["-c", 'windows.sandbox="unelevated"']
     cmd += build_codex_mcp_overrides(
         mcp_servers=mcp_servers,
@@ -1933,8 +1974,30 @@ def build_codex_builder_command(
     cmd += ["-s", "workspace-write"]
     if ephemeral:
         cmd.append("--ephemeral")
-    cmd += ["-C", workdir, "-o", out_md, "-"]
-    return cmd
+    cmd += ["-C", _to_wsl_abs_path(workdir) if use_wsl else workdir, "-o", _to_wsl_abs_path(out_md) if use_wsl else out_md, "-"]
+    return wrap_wsl_command(cmd, wsl_distro=str(wsl_distro), wsl_cwd=wsl_cwd or workdir, run_id=run_id) if use_wsl else cmd
+
+
+def _to_wsl_abs_path(path_str: str) -> str:
+    value = str(path_str)
+    if value.startswith("/"):
+        return value
+    if re.match(r"^[A-Za-z]:[\\/]", value):
+        return windows_to_wsl_path(value)
+    return windows_to_wsl_path(str(pathlib.Path(value).resolve()))
+
+
+def _resolve_wsl_codex_exe(codex_exe: str | None) -> str:
+    def safe(value: str | None) -> bool:
+        s = str(value or "")
+        return bool(s) and not re.match(r"^[A-Za-z]:", s) and not s.lower().endswith((".exe", ".cmd", ".bat")) and "\\" not in s
+    if safe(codex_exe):
+        return str(codex_exe)
+    for key in ("TRIAD_WSL_CODEX_EXE", "TRIAD_CODEX_EXE"):
+        candidate = os.environ.get(key)
+        if safe(candidate):
+            return str(candidate)
+    return "codex"
 
 
 def windows_to_wsl_path(path_str: str) -> str:
@@ -1946,6 +2009,51 @@ def windows_to_wsl_path(path_str: str) -> str:
     drive = m.group(1).lower()
     rest = m.group(2).replace("\\", "/")
     return f"/mnt/{drive}/{rest}"
+
+
+def wrap_wsl_command(inner_cmd: list[str], *, wsl_distro: str, wsl_cwd: str | None = None,
+                     run_id: str | None = None, extra_path: str = "$HOME/.gemini/bin:$HOME/.local/bin") -> list[str]:
+    if run_id:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", str(run_id)):
+            raise ValueError("invalid run_id")
+        script = f'export PATH="{extra_path}:$PATH"; export TRIAD_RUN_ID={shlex.quote(str(run_id))}; exec "$@"'
+    else:
+        script = f'export PATH="{extra_path}:$PATH"; exec "$@"'
+    cmd = ["wsl", "-d", str(wsl_distro)]
+    if wsl_cwd:
+        cmd += ["--cd", _to_wsl_abs_path(wsl_cwd)]
+    return cmd + ["-e", "bash", "-lc", script, "_", *inner_cmd]
+
+
+def cleanup_wsl_run_processes(wsl_distro: str, run_id: str, *, grace_sec: int = 2) -> dict[str, Any]:
+    if not str(wsl_distro).strip():
+        return {"ok": False, "killed": [], "error": "invalid_distro"}
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", str(run_id)):
+        return {"ok": False, "killed": [], "error": "invalid_run_id"}
+    token = shlex.quote("TRIAD_RUN_ID=" + str(run_id))
+    grace = min(2, max(1, int(grace_sec)))
+    script = f'''target={token}
+pids=""
+for f in /proc/[0-9]*/environ; do
+  [ -r "$f" ] || continue
+  pid=${{f#/proc/}}; pid=${{pid%/environ}}
+  [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue
+  if tr '\\000' '\\n' < "$f" 2>/dev/null | grep -Fqx -- "$target"; then pids="$pids $pid"; kill -TERM "$pid" 2>/dev/null || :; fi
+done
+sleep {grace}
+for pid in $pids; do
+  f="/proc/$pid/environ"
+  if [ -r "$f" ] && tr '\\000' '\\n' < "$f" 2>/dev/null | grep -Fqx -- "$target"; then kill -KILL "$pid" 2>/dev/null || :; fi
+  printf 'KILLED:%s\\n' "$pid"
+done'''
+    try:
+        res = subprocess.run(["wsl", "-d", str(wsl_distro), "-e", "bash", "-lc", script], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=15, check=False)
+        output = _coerce_bytes(res.stdout).decode("utf-8", errors="replace")
+        pids = [int(m.group(1)) for line in output.splitlines() if (m := re.fullmatch(r"KILLED:(\d+)", line.strip()))]
+        return {"ok": res.returncode == 0, "distro": str(wsl_distro), "run_id": str(run_id), "killed": pids, "rc": int(res.returncode)}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "distro": str(wsl_distro), "run_id": str(run_id), "killed": [], "error": str(exc)}
 
 
 def build_agy_command(
@@ -2003,18 +2111,7 @@ def build_agy_command(
     if not use_wsl:
         return agy_cmd
 
-    cmd = ["wsl", "-d", str(wsl_distro)]
-    if wsl_cwd:
-        cmd += ["--cd", windows_to_wsl_path(wsl_cwd)]
-    cmd += [
-        "-e",
-        "bash",
-        "-lc",
-        'export PATH="$HOME/.gemini/bin:$HOME/.local/bin:$PATH"; exec "$@"',
-        "_",
-        *agy_cmd,
-    ]
-    return cmd
+    return wrap_wsl_command(agy_cmd, wsl_distro=str(wsl_distro), wsl_cwd=wsl_cwd)
 
 
 def build_agy_reviewer_command(
@@ -2149,8 +2246,9 @@ def append_ledger(ledger_path: pathlib.Path, entry: dict[str, Any]) -> None:
     record = {"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(), **entry}
     if "record_type" not in record:
         record["record_type"] = "run"
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with _LEDGER_LOCK:
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def _resolve_cycle_id(
@@ -2286,6 +2384,8 @@ def _run_cli_subprocess(
     cwd: str | pathlib.Path,
     timeout_sec: int,
     grace_sec: int = DEFAULT_TIMEOUT_GRACE_SEC,
+    wsl_distro: str | None = None,
+    wsl_run_id: str | None = None,
 ) -> tuple[int, bytes, bool]:
     """Run an external agent CLI with optional graceful timeout + partial log preservation.
 
@@ -2327,6 +2427,8 @@ def _run_cli_subprocess(
                     chunks.append(_coerce_bytes(out_kill))
                 except (OSError, subprocess.SubprocessError):
                     pass
+            if wsl_distro and wsl_run_id:
+                cleanup_wsl_run_processes(str(wsl_distro), str(wsl_run_id))
             return 124, b"".join(chunks), True
 
     run_kwargs: dict[str, Any] = {
@@ -2342,10 +2444,17 @@ def _run_cli_subprocess(
         res = subprocess.run(cmd, **run_kwargs)
         return int(res.returncode), _coerce_bytes(res.stdout), False
     except subprocess.TimeoutExpired as exc:
+        if wsl_distro and wsl_run_id:
+            cleanup_wsl_run_processes(str(wsl_distro), str(wsl_run_id))
         return 124, _coerce_bytes(exc.output), True
 
 
 def record_workflow_state(state_path: pathlib.Path, summary: dict[str, Any]) -> dict[str, Any]:
+    with _STATE_LOCK:
+        return _record_workflow_state_unlocked(state_path, summary)
+
+
+def _record_workflow_state_unlocked(state_path: pathlib.Path, summary: dict[str, Any]) -> dict[str, Any]:
     """Atomically persist minimal per-stage workflow checkpoint state for crash/session recovery."""
     state_path = pathlib.Path(state_path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2515,6 +2624,263 @@ def inspect_workflow_state(
     }
 
 
+def normalize_owned_pattern(pattern: str) -> str:
+    raw = str(pattern).strip()
+    is_dir = raw.endswith(("/", "\\"))
+    value = raw.replace("\\", "/")
+    if not value or value.startswith("/") or re.match(r"^[A-Za-z]:", value):
+        raise ValueError(f"Invalid owned_files pattern: {pattern}")
+    parts = [part for part in value.split("/") if part and part != "."]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError(f"Invalid owned_files pattern: {pattern}")
+    return "/".join(parts) + ("/" if is_dir else "")
+
+
+def _owned_pattern_matches_file(pattern: str, rel_file: str) -> bool:
+    p = normalize_owned_pattern(pattern).casefold()
+    f = normalize_owned_pattern(rel_file).rstrip("/").casefold()
+    if not any(ch in p for ch in "*?["):
+        if p.endswith("/"):
+            return f.startswith(p.rstrip("/") + "/")
+        return f == p or f.startswith(p + "/")
+    # Translate glob syntax one segment at a time; '*' never crosses '/'.
+    out, i = ["^"], 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out.append("(?:.*/)?"); i += 3; continue
+        if p.startswith("/**", i) and i + 3 == len(p):
+            out.append("(?:/.*)?"); i += 3; continue
+        ch = p[i]
+        if ch == "*": out.append("[^/]*")
+        elif ch == "?": out.append("[^/]")
+        elif ch == "[":
+            end = p.find("]", i + 1)
+            if end < 0: out.append(r"\[")
+            else:
+                stuff = p[i + 1:end]
+                if stuff.startswith("!"): stuff = "^" + stuff[1:]
+                out.append("[" + stuff.replace("\\", r"\\") + "]"); i = end
+        else: out.append(re.escape(ch))
+        i += 1
+    out.append("$")
+    return bool(re.match("".join(out), f))
+
+
+def _single_globs_may_overlap(a: str, b: str) -> bool:
+    literal = lambda s: re.sub(r"[*?\[].*$", "", s)
+    la, lb = literal(a), literal(b)
+    if la and lb and not (la.startswith(lb) or lb.startswith(la)):
+        return False
+    suffix = lambda s: re.sub(r"^.*[*?\[]", "", s)
+    sa, sb = suffix(a), suffix(b)
+    return not (sa and sb and not (sa.endswith(sb) or sb.endswith(sa)))
+
+
+def _glob_segments_can_overlap(segs_a: list[str], segs_b: list[str]) -> bool:
+    memo: dict[tuple[int, int], bool] = {}
+    def visit(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo: return memo[key]
+        if i == len(segs_a) and j == len(segs_b): return True
+        if i == len(segs_a): return j < len(segs_b) and segs_b[j] == "**" and visit(i, j + 1)
+        if j == len(segs_b): return i < len(segs_a) and segs_a[i] == "**" and visit(i + 1, j)
+        a, b = segs_a[i], segs_b[j]
+        if a == "**":
+            ans = visit(i + 1, j) or visit(i, j + 1)
+        elif b == "**":
+            ans = visit(i, j + 1) or visit(i + 1, j)
+        else:
+            ga, gb = any(c in a for c in "*?[") , any(c in b for c in "*?[")
+            compatible = a == b or fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a) or (ga and gb and _single_globs_may_overlap(a, b))
+            ans = compatible and visit(i + 1, j + 1)
+        memo[key] = ans
+        return ans
+    return visit(0, 0)
+
+
+def patterns_overlap(pat_a: str, pat_b: str) -> bool:
+    a, b = normalize_owned_pattern(pat_a).casefold(), normalize_owned_pattern(pat_b).casefold()
+    if a == b:
+        return True
+    rep_a = a.rstrip("/") + ("/__probe__" if a.endswith("/") else "")
+    rep_b = b.rstrip("/") + ("/__probe__" if b.endswith("/") else "")
+    if _owned_pattern_matches_file(a, rep_b) or _owned_pattern_matches_file(b, rep_a):
+        return True
+    seg_a = a.rstrip("/").split("/"); seg_b = b.rstrip("/").split("/")
+    if a.endswith("/"): seg_a += ["**"]
+    elif not any(c in a for c in "*?["): seg_a += ["**"]
+    if b.endswith("/"): seg_b += ["**"]
+    elif not any(c in b for c in "*?["): seg_b += ["**"]
+    return _glob_segments_can_overlap(seg_a, seg_b)
+
+
+def validate_parallel_shards(shards: list[dict[str, Any]], *, protected_paths: list[str] | None = None) -> list[dict[str, Any]]:
+    if not isinstance(shards, list) or not shards:
+        raise ValueError("workers must be a non-empty list")
+    result, names = [], set()
+    for shard in shards:
+        if not isinstance(shard, dict):
+            raise ValueError("each worker must be an object")
+        name, prompt = str(shard.get("name", "")).strip(), str(shard.get("prompt", "")).strip()
+        prompt_file = str(shard.get("prompt_file", "")).strip()
+        if name in {".", ".."} or name.startswith(".") or name.endswith(".") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or name.casefold() in names:
+            raise ValueError(f"worker name must be unique and valid: {name}")
+        if not prompt and not prompt_file:
+            raise ValueError(f"Shard '{name}' requires a non-empty prompt")
+        patterns = shard.get("owned_files")
+        if not isinstance(patterns, list) or not patterns:
+            raise ValueError(f"Shard '{name}' requires non-empty owned_files")
+        normalized = [normalize_owned_pattern(str(p)) for p in patterns]
+        names.add(name.casefold())
+        copied = dict(shard)
+        copied["owned_files"] = normalized
+        result.append(copied)
+    for i, sa in enumerate(result):
+        for sb in result[i + 1:]:
+            for pa in sa["owned_files"]:
+                for pb in sb["owned_files"]:
+                    if patterns_overlap(pa, pb):
+                        raise ValueError(f"Overlapping owned_files between shard '{sa['name']}' ({pa}) and shard '{sb['name']}' ({pb})")
+    protected = [normalize_owned_pattern(str(p)) for p in (protected_paths or [])]
+    for shard in result:
+        for pa in shard["owned_files"]:
+            for pp in protected:
+                if patterns_overlap(pa, pp):
+                    raise ValueError(f"Shard '{shard['name']}' owned_files '{pa}' overlaps protected path '{pp}'")
+    return result
+
+
+def audit_parallel_mutations(mutated_files: list[str], allowed_patterns: list[str]) -> list[str]:
+    allowed = [normalize_owned_pattern(p) for p in allowed_patterns]
+    outside = []
+    for raw in mutated_files:
+        raw_s = str(raw).replace("\\", "/")
+        if raw_s.startswith("../") or raw_s == ".." or raw_s.startswith("HEAD:"):
+            outside.append(raw_s)
+            continue
+        f = normalize_owned_pattern(raw_s)
+        if not any(_owned_pattern_matches_file(pat, f) for pat in allowed):
+            outside.append(f)
+    return sorted(set(outside))
+
+
+def _cmd_parallel_builders(args: argparse.Namespace) -> int:
+    workdir = str(args.workdir)
+    prof, _, _ = resolve_profile(args.profile, workdir)
+    try:
+        raw = json.loads(pathlib.Path(args.manifest).read_text(encoding="utf-8"))
+        workers = raw if isinstance(raw, list) else raw.get("workers") if isinstance(raw, dict) else None
+        shards = validate_parallel_shards(workers, protected_paths=prof.get("guards", {}).get("protected_paths", []))
+    except (ValueError, OSError, json.JSONDecodeError, AttributeError) as exc:
+        print(json.dumps({"role":"parallel-builders","status":"invalid_manifest","rc":2,"is_error":True,"error_kind":"shard_validation_failed","message":str(exc)}, indent=2))
+        return 2
+    pool_size = max(1, min(8, int(args.max_workers))) if int(args.max_workers) > 0 else min(len(shards), 8)
+    workdir_path = pathlib.Path(workdir).resolve()
+    out_dir = pathlib.Path(args.out_dir).resolve()
+    if out_dir == workdir_path or workdir_path.is_relative_to(out_dir):
+        print(json.dumps({"role":"parallel-builders","status":"invalid_manifest","rc":2,"is_error":True,"message":"--out-dir must not be the workdir or a parent of workdir"}, indent=2))
+        return 2
+    union_owned = sorted({p for s in shards for p in s["owned_files"]})
+    namespaces = []
+    temp_prompt_dir = tempfile.TemporaryDirectory(prefix="triad-parallel-prompts-")
+    manifest_dir = pathlib.Path(args.manifest).resolve().parent
+    def _is_existing_file(p: pathlib.Path) -> bool:
+        try:
+            return p.is_file()
+        except OSError:
+            return False
+    try:
+        for shard in shards:
+            vals: dict[str, Any] = {}
+            vals.update({k: shard.get(k) for k in ("engine","mode","model","tier","effort","escalated_from","guidance_mode","mcp_config","setting_sources","state_file","codex_wsl_distro","codex_skip_git_repo_check")})
+            vals.update({"prompt": "",
+                         "out_dir": str(out_dir / shard["name"]), "workdir": workdir, "profile": args.profile,
+                         "ledger": args.ledger, "run_name": shard["name"], "run_id": "", "no_lock": True,
+                         "dry_run": bool(args.dry_run), "effort": shard.get("effort") or "", "tier": shard.get("tier") or "auto",
+                         "escalated_from": shard.get("escalated_from") or "", "no_ephemeral": bool(shard.get("no_ephemeral", False)),
+                         "timeout": shard.get("timeout"), "timeout_grace": shard.get("timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC),
+                         "disable_user_hooks": bool(shard.get("disable_user_hooks", False)), "_parallel_capture": True})
+            prompt_file_value = str(shard.get("prompt_file") or "")
+            if prompt_file_value:
+                prompt_path = pathlib.Path(prompt_file_value)
+                candidates = [prompt_path] if prompt_path.is_absolute() else [manifest_dir / prompt_path, workdir_path / prompt_path, pathlib.Path.cwd() / prompt_path]
+                prompt_file = next((p.resolve() for p in candidates if _is_existing_file(p)), candidates[0].resolve())
+                vals["prompt"] = str(prompt_file)
+            else:
+                prompt_value = str(shard.get("prompt") or "")
+                prompt_file = None
+                if "\n" not in prompt_value and "\r" not in prompt_value and len(prompt_value) <= 240:
+                    prompt_path = pathlib.Path(prompt_value)
+                    candidates = [prompt_path] if prompt_path.is_absolute() else [manifest_dir / prompt_path, workdir_path / prompt_path, pathlib.Path.cwd() / prompt_path]
+                    prompt_file = next((p.resolve() for p in candidates if _is_existing_file(p)), None)
+                if prompt_file is not None:
+                    vals["prompt"] = str(prompt_file)
+                else:
+                    prompt_path = pathlib.Path(temp_prompt_dir.name) / f"{shard['name']}.txt"
+                    prompt_path.write_text(prompt_value, encoding="utf-8")
+                    vals["prompt"] = str(prompt_path)
+            namespaces.append(argparse.Namespace(**vals))
+    except BaseException:
+        temp_prompt_dir.cleanup()
+        raise
+    if args.dry_run:
+        plans = []
+        try:
+            for ns in namespaces:
+                try:
+                    _cmd_builder(ns)
+                    plans.append(ns._parallel_summary)
+                except Exception as exc:
+                    plans.append({"role":"builder","run_name":ns.run_name,"status":"error","rc":1,"is_error":True,"error_kind":type(exc).__name__,"message":str(exc)})
+            print(json.dumps({"role":"parallel-builders","dry_run":True,"lock_enabled":not args.no_lock,"max_workers":pool_size,"owned_files_union":union_owned,"workers":plans}, indent=2))
+            return 0 if all(p.get("rc", 0) == 0 for p in plans) else 1
+        finally:
+            temp_prompt_dir.cleanup()
+    batch_run_id = generate_run_id()
+    lock = WorkspaceLock(workdir, role="parallel-builders", engine="multi", run_id=batch_run_id)
+    if not args.no_lock:
+        try:
+            lock.acquire()
+        except WorkspaceLockError as exc:
+            temp_prompt_dir.cleanup()
+            print(json.dumps({"role":"parallel-builders","status":"blocked_lock","rc":3,"is_error":True,"message":str(exc)}, indent=2))
+            return 3
+    excluded = [out_dir] + ([pathlib.Path(args.ledger).resolve()] if args.ledger else [])
+    excluded += [pathlib.Path(s["state_file"]).resolve() for s in shards if s.get("state_file")]
+    before = _capture_workspace_fingerprint(workdir, excluded, include_ignored=True)
+    started = time.monotonic()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futures = [pool.submit(_cmd_builder, ns) for ns in namespaces]
+            rcs = []
+            for ns, future in zip(namespaces, futures):
+                try:
+                    rcs.append(int(future.result()))
+                except Exception as exc:
+                    rcs.append(1)
+                    ns._parallel_summary = {"role":"builder","run_name":getattr(ns, "run_name", None),"status":"error","rc":1,"is_error":True,"error_kind":type(exc).__name__,"message":str(exc)}
+        summaries = [getattr(ns, "_parallel_summary", {"rc": rc, "status":"failed"}) for ns, rc in zip(namespaces, rcs)]
+        after = _capture_workspace_fingerprint(workdir, excluded, include_ignored=True)
+    finally:
+        if not args.no_lock:
+            lock.release()
+    mutated = _diff_workspace_fingerprints(before, after)
+    if before.get("mode") == "git":
+        git_root = pathlib.Path(_find_git_root(workdir) or workdir).resolve()
+        rel_workdir = workdir_path.relative_to(git_root).as_posix() if workdir_path != git_root else ""
+        if rel_workdir:
+            mutated = [m[len(rel_workdir) + 1:] if m.startswith(rel_workdir + "/") else "../" + m for m in mutated]
+    outside = audit_parallel_mutations(mutated, union_owned)
+    if outside and not args.allow_unowned_writes: rc, status = 4, "scope_violation"
+    elif all(x == 0 for x in rcs): rc, status = 0, "completed"
+    elif any(x == 0 for x in rcs): rc, status = 1, "partial_failure"
+    else: rc, status = 1, "failed"
+    temp_prompt_dir.cleanup()
+    print(json.dumps({"role":"parallel-builders","batch_run_id":batch_run_id,"status":status,"rc":rc,"workers":summaries,
+                      "mutated_files":mutated,"out_of_scope_files":outside,"duration_sec":round(time.monotonic()-started,1),"ledger":args.ledger}, indent=2))
+    return rc
+
+
 def _cmd_builder(args: argparse.Namespace) -> int:
     prof, prof_source, prof_base_dir = resolve_profile(args.profile, args.workdir)
     bcfg, active_mode = merge_builder_mode(prof.get("builder", {}), getattr(args, "mode", None))
@@ -2663,6 +3029,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             auto_approve_tools=auto_approve_mcp,
         )
         ignore_cfg = bool(bcfg.get("strict_mcp", True)) and (bool(mcp_overrides) or not mcp_cfg)
+        raw_codex_wsl = getattr(args, "codex_wsl_distro", None) or bcfg.get("codex_wsl_distro") or os.environ.get("TRIAD_CODEX_WSL_DISTRO") or None
+        codex_wsl = str(raw_codex_wsl).strip() if raw_codex_wsl else None
         cmd = build_codex_builder_command(
             model=model,
             effort=effort,
@@ -2675,12 +3043,19 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             allowed_tools=bcfg.get("allowed_tools"),
             disallowed_tools=bcfg.get("disallowed_tools"),
             auto_approve_mcp_tools=auto_approve_mcp,
+            wsl_distro=codex_wsl,
+            wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if codex_wsl else None,
+            skip_git_repo_check=bool(getattr(args, "codex_skip_git_repo_check", False) or bcfg.get("codex_skip_git_repo_check", False)),
+            run_id=run_id if codex_wsl else None,
         )
         plan_extra["sandbox"] = "workspace-write"
         plan_extra["ignore_user_config"] = ignore_cfg
         plan_extra["codex_mcp_inline"] = bool(mcp_overrides)
         plan_extra["ephemeral"] = ephemeral
         plan_extra["disallowed_tools_count"] = 0
+        if codex_wsl:
+            plan_extra["wsl_distro"] = codex_wsl
+            stdin_text = stdin_text.replace("\r\n", "\n")
     elif engine == "agy":
         agy_mode = str(bcfg.get("agy_mode", "accept-edits"))
         agy_settings = bcfg.get("agy_settings")
@@ -2777,7 +3152,10 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "command": cmd,
     }
     if args.dry_run:
-        print(json.dumps(plan, indent=2))
+        if getattr(args, "_parallel_capture", False):
+            args._parallel_summary = plan
+        else:
+            print(json.dumps(plan, indent=2))
         return 0
 
     if use_lock:
@@ -2807,7 +3185,10 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 append_ledger(pathlib.Path(args.ledger), lock_summary)
             if state_file:
                 record_workflow_state(state_file, lock_summary)
-            print(json.dumps(lock_summary, indent=2))
+            if getattr(args, "_parallel_capture", False):
+                args._parallel_summary = lock_summary
+            else:
+                print(json.dumps(lock_summary, indent=2))
             return 3
 
     try:
@@ -2827,6 +3208,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             cwd=args.workdir,
             timeout_sec=timeout_sec,
             grace_sec=timeout_grace,
+            wsl_distro=plan_extra.get("wsl_distro"),
+            wsl_run_id=run_id if plan_extra.get("wsl_distro") else None,
         )
         dur = round(time.monotonic() - t0, 1)
         final_text = ""
@@ -2999,7 +3382,10 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         append_ledger(pathlib.Path(args.ledger), summary)
     if state_file:
         record_workflow_state(state_file, summary)
-    print(json.dumps(summary, indent=2))
+    if getattr(args, "_parallel_capture", False):
+        args._parallel_summary = summary
+    else:
+        print(json.dumps(summary, indent=2))
     return effective_rc
 
 
@@ -3117,6 +3503,9 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     readonly_settings: dict[str, Any] | None = None
     plan_extra: dict[str, Any] = {}
     if engine == "codex":
+        raw_codex_wsl = getattr(args, "codex_wsl_distro", None) or rcfg.get("codex_wsl_distro") or os.environ.get("TRIAD_CODEX_WSL_DISTRO") or None
+        codex_wsl = str(raw_codex_wsl).strip() if raw_codex_wsl else None
+        codex_skip_git = bool(getattr(args, "codex_skip_git_repo_check", False) or rcfg.get("codex_skip_git_repo_check", False))
         cmd = build_codex_command(
             model=model,
             effort=effort,
@@ -3126,13 +3515,21 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             images=args.images,
             max_images=max_images,
             ephemeral=ephemeral,
+            wsl_distro=str(codex_wsl) if codex_wsl else None,
+            wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if codex_wsl else None,
+            skip_git_repo_check=codex_skip_git,
+            run_id=run_id if codex_wsl else None,
         )
+        if codex_wsl:
+            stdin_text = prompt_text.replace("\r\n", "\n")
         plan_extra = {
             "ignore_user_config": True,
             "zero_user_mcp": True,
             "zero_stop_hooks": True,
             "ephemeral": ephemeral,
         }
+        if codex_wsl:
+            plan_extra["wsl_distro"] = codex_wsl
     elif engine == "claude":
         cmd = build_claude_reviewer_command(
             model=model,
@@ -3392,12 +3789,17 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             stdin_text = "\n\n".join(parts)
 
         t0 = time.monotonic()
+        active_wsl_distro = codex_wsl if engine == "codex" else (agy_wsl if engine == "agy" else None)
+        if active_wsl_distro:
+            stdin_text = stdin_text.replace("\r\n", "\n")
         raw_rc, proc_stdout, timed_out = _run_cli_subprocess(
             cmd,
             input_bytes=stdin_text.encode("utf-8"),
             cwd=args.workdir,
             timeout_sec=timeout_sec,
             grace_sec=timeout_grace,
+            wsl_distro=active_wsl_distro,
+            wsl_run_id=run_id if active_wsl_distro else None,
         )
         dur = round(time.monotonic() - t0, 1)
         ws_after = _capture_workspace_fingerprint(args.workdir, exclude_mutation_paths)
@@ -3789,13 +4191,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     report = _install_global.doctor_report(
         workdir=pathlib.Path(args.workdir),
         home=pathlib.Path(args.home) if args.home else None,
+        wsl_distro=getattr(args, "wsl", None),
     )
     print(json.dumps(report, indent=2))
     if args.strict:
         skills_ok = all(
             v["exists"] and not v["is_symlink"] for v in report["skills"].values()
         )
-        ok = bool(report["triad_root_exists"] and report["default_profile_exists"] and skills_ok)
+        ok = bool(report["triad_root_exists"] and report["default_profile_exists"] and skills_ok and (not getattr(args, "wsl", None) or report.get("wsl", {}).get("ok")))
         return 0 if ok else 1
     return 0 if report["triad_root_exists"] else 1
 
@@ -3861,6 +4264,8 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="", help="Optional task complexity tag (defaults to resolved routing tier when --cycle-id is set)")
     pb.add_argument("--harness", default="triad", help="Optional workflow harness label for stratified comparison (default: triad)")
     pb.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag (unknown, subscription, api, mixed)")
+    pb.add_argument("--codex-wsl-distro", default=None, help="Optional WSL distro for Codex Builder on Windows (pass '' to force native Windows even if TRIAD_CODEX_WSL_DISTRO is set)")
+    pb.add_argument("--codex-skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check to Codex CLI")
     pb.add_argument("--ledger", default=None)
     pb.add_argument("--dry-run", action="store_true")
     pb.set_defaults(func=_cmd_builder)
@@ -3924,9 +4329,23 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="", help="Optional task complexity tag (defaults to resolved routing tier when --cycle-id is set)")
     pr.add_argument("--harness", default="triad", help="Optional workflow harness label for stratified comparison (default: triad)")
     pr.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag (unknown, subscription, api, mixed)")
+    pr.add_argument("--codex-wsl-distro", default=None, help="Optional WSL distro for Codex Reviewer on Windows (pass '' to force native Windows even if TRIAD_CODEX_WSL_DISTRO is set)")
+    pr.add_argument("--codex-skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check to Codex CLI")
     pr.add_argument("--ledger", default=None)
     pr.add_argument("--dry-run", action="store_true")
     pr.set_defaults(func=_cmd_reviewer)
+
+    ppb = sub.add_parser("parallel-builders", help="Run disjoint Builder shards concurrently")
+    ppb.add_argument("--manifest", required=True)
+    ppb.add_argument("--out-dir", required=True)
+    ppb.add_argument("--workdir", default=".")
+    ppb.add_argument("--profile", default=None)
+    ppb.add_argument("--ledger", default=None)
+    ppb.add_argument("--max-workers", type=int, default=0)
+    ppb.add_argument("--no-lock", action="store_true")
+    ppb.add_argument("--allow-unowned-writes", action="store_true", default=False)
+    ppb.add_argument("--dry-run", action="store_true")
+    ppb.set_defaults(func=_cmd_parallel_builders)
 
     pc = sub.add_parser("classify", help="Deterministically classify a brief's adaptive effort tier")
     pc.add_argument("--prompt", required=True)
@@ -4014,6 +4433,7 @@ def main(argv: list[str] | None = None) -> int:
     pdoc = sub.add_parser("doctor", help="Inspect global TRIAD setup, profile resolution, engines, and skills")
     pdoc.add_argument("--workdir", default=".", help="Working directory for profile resolution check")
     pdoc.add_argument("--home", default=None, help="Override home directory for global setup check")
+    pdoc.add_argument("--wsl", default=None, help="Optional WSL distro name (e.g. Debian) to probe for codex/python3/git/rg/perl/jq/patch toolchain readiness")
     pdoc.add_argument(
         "--strict",
         action="store_true",
