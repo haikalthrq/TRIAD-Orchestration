@@ -513,8 +513,8 @@ def doctor_report(
         "binaries": binaries,
         "skills": skills_status,
     }
-    if wsl_distro is not None:
-        report["wsl"] = check_wsl_toolchain(wsl_distro)
+    if wsl_distro and str(wsl_distro).strip():
+        report["wsl"] = check_wsl_toolchain(str(wsl_distro).strip())
     return report
 
 

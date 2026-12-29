@@ -942,12 +942,74 @@ def capture_artifact_identity(
     }
 
 
+DEFAULT_IGNORED_CACHE_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".cache",
+        ".vite",
+        ".turbo",
+        ".next",
+        "target",
+        "dist",
+        "build",
+        "coverage",
+    }
+)
+DEFAULT_IGNORED_SHA_MAX_BYTES = 16 * 1024 * 1024
+DEFAULT_IGNORED_WALK_CAP = 1000
+
+
+def _is_ignored_cache_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if any(seg in DEFAULT_IGNORED_CACHE_DIRS for seg in parts):
+        return True
+    low = parts[-1].lower()
+    return low.endswith((".pyc", ".pyo"))
+
+
+def _matches_any_watch_pattern(rel_path: str, patterns: list[str] | None) -> bool:
+    if not patterns:
+        return False
+    norm = rel_path.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    for pat in patterns:
+        try:
+            if _owned_pattern_matches_file(pat, norm) or patterns_overlap(pat, norm):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _fingerprint_ignored_file(xy: str, fp: pathlib.Path) -> tuple[str, int | None, str | int | None]:
+    try:
+        st = fp.stat()
+        if st.st_size > DEFAULT_IGNORED_SHA_MAX_BYTES:
+            return (xy, st.st_size, st.st_mtime_ns)
+        return (xy, st.st_size, _sha256_file(fp))
+    except OSError:
+        return (xy, None, None)
+
+
 def _capture_workspace_fingerprint(
     workdir: str | pathlib.Path,
     exclude_paths: list[pathlib.Path] | None = None,
-    *, include_ignored: bool = False,
+    *,
+    include_ignored: bool = False,
+    ignored_watch_patterns: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Capture lightweight pre/post workspace state to detect unauthorized mutations by a Reviewer."""
+    """Capture lightweight pre/post workspace state to detect unauthorized mutations."""
     wd = pathlib.Path(workdir).expanduser().resolve()
     excludes = [p.resolve() for p in (exclude_paths or []) if p is not None]
     git_root = _find_git_root(wd)
@@ -960,7 +1022,7 @@ def _capture_workspace_fingerprint(
             if include_ignored:
                 status_args.append("--ignored=matching")
             raw_st = _run_git_bytes_safe(git_root, *status_args)
-            entries: dict[str, tuple[str, int | None, str | None]] = {}
+            entries: dict[str, tuple[Any, ...]] = {}
             if raw_st:
                 tokens = raw_st.split(b"\x00")
                 if tokens and tokens[-1] == b"":
@@ -985,19 +1047,45 @@ def _capture_workspace_fingerprint(
                         fp = (git_root / cand_rel).resolve()
                         if _is_under_any(fp, excludes):
                             continue
-                        if xy == "!!" and include_ignored and fp.is_dir():
-                            for root_s, dirs, files in os.walk(fp):
-                                root_p = pathlib.Path(root_s)
-                                dirs[:] = [d for d in dirs if not _is_under_any(root_p / d, excludes)]
-                                for fn in files:
-                                    child = root_p / fn
-                                    if _is_under_any(child, excludes):
-                                        continue
-                                    child_rel = child.relative_to(git_root).as_posix()
-                                    try:
-                                        entries[child_rel] = (xy, child.stat().st_size, _sha256_file(child))
-                                    except OSError:
-                                        entries[child_rel] = (xy, None, None)
+                        if xy == "!!" and include_ignored:
+                            if _is_ignored_cache_path(cand_rel) and not _matches_any_watch_pattern(cand_rel, ignored_watch_patterns):
+                                continue
+                            if fp.is_dir():
+                                walked = 0
+                                capped = False
+                                for root_s, dirs, files in os.walk(fp):
+                                    root_p = pathlib.Path(root_s)
+                                    pruned_dirs: list[str] = []
+                                    for d in dirs:
+                                        dp = root_p / d
+                                        if _is_under_any(dp, excludes):
+                                            continue
+                                        d_rel = dp.relative_to(git_root).as_posix()
+                                        if d in DEFAULT_IGNORED_CACHE_DIRS and not _matches_any_watch_pattern(d_rel + "/", ignored_watch_patterns):
+                                            continue
+                                        pruned_dirs.append(d)
+                                    dirs[:] = pruned_dirs
+                                    for fn in files:
+                                        child = root_p / fn
+                                        if _is_under_any(child, excludes):
+                                            continue
+                                        child_rel = child.relative_to(git_root).as_posix()
+                                        if _is_ignored_cache_path(child_rel) and not _matches_any_watch_pattern(child_rel, ignored_watch_patterns):
+                                            continue
+                                        walked += 1
+                                        if walked > DEFAULT_IGNORED_WALK_CAP:
+                                            capped = True
+                                            break
+                                        entries[child_rel] = _fingerprint_ignored_file(xy, child)
+                                    if capped:
+                                        break
+                                if capped:
+                                    entries[cand_rel.rstrip("/")] = (xy, "walk_capped", walked)
+                                continue
+                            if fp.exists() and fp.is_file():
+                                entries[cand_rel] = _fingerprint_ignored_file(xy, fp)
+                            else:
+                                entries[cand_rel] = (xy, None, None)
                             continue
                         if fp.exists() and fp.is_file():
                             entries[cand_rel] = (xy, fp.stat().st_size, _sha256_file(fp))
@@ -1836,6 +1924,7 @@ def build_codex_mcp_overrides(
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
     auto_approve_tools: bool = True,
+    wsl_translate: bool = False,
 ) -> list[str]:
     """Translate profile `codex_mcp_servers` or standard `mcp_config` JSON into Codex `-c` flags.
 
@@ -1891,6 +1980,8 @@ def build_codex_mcp_overrides(
             overrides += ["-c", f"{prefix}.args={json.dumps(arg_list)}"]
         if spec.get("cwd"):
             cwd_val = os.path.expandvars(str(spec["cwd"]))
+            if wsl_translate:
+                cwd_val = _to_wsl_abs_path(cwd_val)
             overrides += ["-c", f"{prefix}.cwd={json.dumps(cwd_val)}"]
         env_map = spec.get("env")
         if isinstance(env_map, dict):
@@ -1970,6 +2061,7 @@ def build_codex_builder_command(
         allowed_tools=allowed_tools,
         disallowed_tools=disallowed_tools,
         auto_approve_tools=auto_approve_mcp_tools,
+        wsl_translate=use_wsl,
     )
     cmd += ["-s", "workspace-write"]
     if ephemeral:
@@ -2025,6 +2117,39 @@ def wrap_wsl_command(inner_cmd: list[str], *, wsl_distro: str, wsl_cwd: str | No
     return cmd + ["-e", "bash", "-lc", script, "_", *inner_cmd]
 
 
+def _resolve_wsl_distro(
+    cli_val: Any,
+    cfg: dict[str, Any],
+    cfg_key: str,
+    env_key: str,
+) -> str | None:
+    """Resolve optional WSL distro with explicit CLI/profile opt-out precedence.
+
+    Precedence:
+      1. Explicit CLI flag (`--codex-wsl-distro`): `""` or `False` disables WSL even if env is set.
+      2. Explicit profile key (`cfg[cfg_key]`): `False` or `""` disables WSL even if env is set;
+         `None` (or key absent) falls through to `os.environ[env_key]`.
+      3. Environment variable `env_key`.
+    """
+    if cli_val is not None:
+        if cli_val is False:
+            return None
+        s = str(cli_val).strip()
+        return s or None
+    if cfg_key in cfg:
+        pval = cfg.get(cfg_key)
+        if pval is False:
+            return None
+        if isinstance(pval, str):
+            s = pval.strip()
+            return s or None
+        if pval is not None:
+            s = str(pval).strip()
+            return s or None
+    env_val = str(os.environ.get(env_key, "") or "").strip()
+    return env_val or None
+
+
 def cleanup_wsl_run_processes(wsl_distro: str, run_id: str, *, grace_sec: int = 2) -> dict[str, Any]:
     if not str(wsl_distro).strip():
         return {"ok": False, "killed": [], "error": "invalid_distro"}
@@ -2040,7 +2165,7 @@ for f in /proc/[0-9]*/environ; do
   [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue
   if tr '\\000' '\\n' < "$f" 2>/dev/null | grep -Fqx -- "$target"; then pids="$pids $pid"; kill -TERM "$pid" 2>/dev/null || :; fi
 done
-sleep {grace}
+[ -n "$pids" ] && sleep {grace}
 for pid in $pids; do
   f="/proc/$pid/environ"
   if [ -r "$f" ] && tr '\\000' '\\n' < "$f" 2>/dev/null | grep -Fqx -- "$target"; then kill -KILL "$pid" 2>/dev/null || :; fi
@@ -2068,6 +2193,7 @@ def build_agy_command(
     skip_permissions: bool = False,
     wsl_distro: str | None = None,
     wsl_cwd: str | None = None,
+    run_id: str | None = None,
     agy_exe: str | None = None,
 ) -> list[str]:
     """Build Antigravity CLI (`agy`) headless stream-json command (no `-p` when streaming stdin).
@@ -2111,7 +2237,7 @@ def build_agy_command(
     if not use_wsl:
         return agy_cmd
 
-    return wrap_wsl_command(agy_cmd, wsl_distro=str(wsl_distro), wsl_cwd=wsl_cwd)
+    return wrap_wsl_command(agy_cmd, wsl_distro=str(wsl_distro), wsl_cwd=wsl_cwd, run_id=run_id)
 
 
 def build_agy_reviewer_command(
@@ -2124,6 +2250,7 @@ def build_agy_reviewer_command(
     max_images: int = 8,
     wsl_distro: str | None = None,
     wsl_cwd: str | None = None,
+    run_id: str | None = None,
     agy_exe: str | None = None,
 ) -> list[str]:
     """Build strictly read-only Antigravity CLI Reviewer command (`--mode plan` + deny settings)."""
@@ -2139,6 +2266,7 @@ def build_agy_reviewer_command(
         skip_permissions=False,
         wsl_distro=wsl_distro,
         wsl_cwd=wsl_cwd,
+        run_id=run_id,
         agy_exe=agy_exe,
     )
 
@@ -2639,6 +2767,8 @@ def normalize_owned_pattern(pattern: str) -> str:
 def _owned_pattern_matches_file(pattern: str, rel_file: str) -> bool:
     p = normalize_owned_pattern(pattern).casefold()
     f = normalize_owned_pattern(rel_file).rstrip("/").casefold()
+    if p == "**":
+        return True
     if not any(ch in p for ch in "*?["):
         if p.endswith("/"):
             return f.startswith(p.rstrip("/") + "/")
@@ -2666,13 +2796,35 @@ def _owned_pattern_matches_file(pattern: str, rel_file: str) -> bool:
     return bool(re.match("".join(out), f))
 
 
+def _glob_trailing_literal(seg: str) -> str:
+    """Return the fixed literal suffix after the last glob wildcard or `[...]` class."""
+    last_end = 0
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch in ("*", "?"):
+            last_end = i + 1
+            i += 1
+        elif ch == "[":
+            end = seg.find("]", i + 1)
+            if end >= 0:
+                last_end = end + 1
+                i = end + 1
+            else:
+                last_end = i + 1
+                i += 1
+        else:
+            i += 1
+    return seg[last_end:]
+
+
 def _single_globs_may_overlap(a: str, b: str) -> bool:
     literal = lambda s: re.sub(r"[*?\[].*$", "", s)
     la, lb = literal(a), literal(b)
     if la and lb and not (la.startswith(lb) or lb.startswith(la)):
         return False
-    suffix = lambda s: re.sub(r"^.*[*?\[]", "", s)
-    sa, sb = suffix(a), suffix(b)
+    sa, sb = _glob_trailing_literal(a), _glob_trailing_literal(b)
     return not (sa and sb and not (sa.endswith(sb) or sb.endswith(sa)))
 
 
@@ -2767,10 +2919,13 @@ def audit_parallel_mutations(mutated_files: list[str], allowed_patterns: list[st
 def _cmd_parallel_builders(args: argparse.Namespace) -> int:
     workdir = str(args.workdir)
     prof, _, _ = resolve_profile(args.profile, workdir)
+    protected_paths_cfg = list(prof.get("guards", {}).get("protected_paths", []) or [])
+    batch_state_file = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
+    batch_cycle_id = _resolve_cycle_id(args, state_file=batch_state_file)
     try:
         raw = json.loads(pathlib.Path(args.manifest).read_text(encoding="utf-8"))
         workers = raw if isinstance(raw, list) else raw.get("workers") if isinstance(raw, dict) else None
-        shards = validate_parallel_shards(workers, protected_paths=prof.get("guards", {}).get("protected_paths", []))
+        shards = validate_parallel_shards(workers, protected_paths=protected_paths_cfg)
     except (ValueError, OSError, json.JSONDecodeError, AttributeError) as exc:
         print(json.dumps({"role":"parallel-builders","status":"invalid_manifest","rc":2,"is_error":True,"error_kind":"shard_validation_failed","message":str(exc)}, indent=2))
         return 2
@@ -2799,7 +2954,16 @@ def _cmd_parallel_builders(args: argparse.Namespace) -> int:
                          "dry_run": bool(args.dry_run), "effort": shard.get("effort") or "", "tier": shard.get("tier") or "auto",
                          "escalated_from": shard.get("escalated_from") or "", "no_ephemeral": bool(shard.get("no_ephemeral", False)),
                          "timeout": shard.get("timeout"), "timeout_grace": shard.get("timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC),
-                         "disable_user_hooks": bool(shard.get("disable_user_hooks", False)), "_parallel_capture": True})
+                         "disable_user_hooks": bool(shard.get("disable_user_hooks", False)),
+                         "state_file": shard.get("state_file") or getattr(args, "state_file", None),
+                         "cycle_id": str(shard.get("cycle_id") or batch_cycle_id or ""),
+                         "task_id": str(shard.get("task_id") or getattr(args, "task_id", "") or ""),
+                         "project_type": str(shard.get("project_type") or getattr(args, "project_type", "") or ""),
+                         "task_type": str(shard.get("task_type") or getattr(args, "task_type", "") or ""),
+                         "complexity": str(shard.get("complexity") or getattr(args, "complexity", "") or ""),
+                         "harness": str(shard.get("harness") or getattr(args, "harness", "triad") or "triad"),
+                         "billing_mode": str(shard.get("billing_mode") or getattr(args, "billing_mode", "unknown") or "unknown"),
+                         "_parallel_capture": True})
             prompt_file_value = str(shard.get("prompt_file") or "")
             if prompt_file_value:
                 prompt_path = pathlib.Path(prompt_file_value)
@@ -2832,7 +2996,10 @@ def _cmd_parallel_builders(args: argparse.Namespace) -> int:
                     plans.append(ns._parallel_summary)
                 except Exception as exc:
                     plans.append({"role":"builder","run_name":ns.run_name,"status":"error","rc":1,"is_error":True,"error_kind":type(exc).__name__,"message":str(exc)})
-            print(json.dumps({"role":"parallel-builders","dry_run":True,"lock_enabled":not args.no_lock,"max_workers":pool_size,"owned_files_union":union_owned,"workers":plans}, indent=2))
+            dry_out = {"role":"parallel-builders","dry_run":True,"lock_enabled":not args.no_lock,"max_workers":pool_size,"owned_files_union":union_owned,"workers":plans}
+            if batch_cycle_id:
+                dry_out["cycle_id"] = batch_cycle_id
+            print(json.dumps(dry_out, indent=2))
             return 0 if all(p.get("rc", 0) == 0 for p in plans) else 1
         finally:
             temp_prompt_dir.cleanup()
@@ -2846,8 +3013,11 @@ def _cmd_parallel_builders(args: argparse.Namespace) -> int:
             print(json.dumps({"role":"parallel-builders","status":"blocked_lock","rc":3,"is_error":True,"message":str(exc)}, indent=2))
             return 3
     excluded = [out_dir] + ([pathlib.Path(args.ledger).resolve()] if args.ledger else [])
+    if batch_state_file:
+        excluded.append(batch_state_file.resolve())
     excluded += [pathlib.Path(s["state_file"]).resolve() for s in shards if s.get("state_file")]
-    before = _capture_workspace_fingerprint(workdir, excluded, include_ignored=True)
+    watch_ignored = list(union_owned) + protected_paths_cfg
+    before = _capture_workspace_fingerprint(workdir, excluded, include_ignored=True, ignored_watch_patterns=watch_ignored)
     started = time.monotonic()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as pool:
@@ -2860,7 +3030,7 @@ def _cmd_parallel_builders(args: argparse.Namespace) -> int:
                     rcs.append(1)
                     ns._parallel_summary = {"role":"builder","run_name":getattr(ns, "run_name", None),"status":"error","rc":1,"is_error":True,"error_kind":type(exc).__name__,"message":str(exc)}
         summaries = [getattr(ns, "_parallel_summary", {"rc": rc, "status":"failed"}) for ns, rc in zip(namespaces, rcs)]
-        after = _capture_workspace_fingerprint(workdir, excluded, include_ignored=True)
+        after = _capture_workspace_fingerprint(workdir, excluded, include_ignored=True, ignored_watch_patterns=watch_ignored)
     finally:
         if not args.no_lock:
             lock.release()
@@ -2876,8 +3046,21 @@ def _cmd_parallel_builders(args: argparse.Namespace) -> int:
     elif any(x == 0 for x in rcs): rc, status = 1, "partial_failure"
     else: rc, status = 1, "failed"
     temp_prompt_dir.cleanup()
-    print(json.dumps({"role":"parallel-builders","batch_run_id":batch_run_id,"status":status,"rc":rc,"workers":summaries,
-                      "mutated_files":mutated,"out_of_scope_files":outside,"duration_sec":round(time.monotonic()-started,1),"ledger":args.ledger}, indent=2))
+    batch_out: dict[str, Any] = {
+        "role": "parallel-builders",
+        "batch_run_id": batch_run_id,
+        "status": status,
+        "rc": rc,
+        "workers": summaries,
+        "mutated_files": mutated,
+        "out_of_scope_files": outside,
+        "scope_audit_mode": "shared_workdir_union",
+        "duration_sec": round(time.monotonic() - started, 1),
+        "ledger": args.ledger,
+    }
+    if batch_cycle_id:
+        batch_out["cycle_id"] = batch_cycle_id
+    print(json.dumps(batch_out, indent=2))
     return rc
 
 
@@ -3019,6 +3202,12 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             plan_extra["setting_sources"] = str(setting_sources).strip()
     elif engine == "codex":
         ephemeral = (not args.no_ephemeral) and bool(bcfg.get("codex_ephemeral", True))
+        codex_wsl = _resolve_wsl_distro(
+            getattr(args, "codex_wsl_distro", None),
+            bcfg,
+            "codex_wsl_distro",
+            "TRIAD_CODEX_WSL_DISTRO",
+        )
         codex_mcp_servers = bcfg.get("codex_mcp_servers")
         auto_approve_mcp = bool(bcfg.get("codex_auto_approve_mcp_tools", True))
         mcp_overrides = build_codex_mcp_overrides(
@@ -3027,10 +3216,19 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             allowed_tools=bcfg.get("allowed_tools"),
             disallowed_tools=bcfg.get("disallowed_tools"),
             auto_approve_tools=auto_approve_mcp,
+            wsl_translate=bool(codex_wsl),
         )
         ignore_cfg = bool(bcfg.get("strict_mcp", True)) and (bool(mcp_overrides) or not mcp_cfg)
-        raw_codex_wsl = getattr(args, "codex_wsl_distro", None) or bcfg.get("codex_wsl_distro") or os.environ.get("TRIAD_CODEX_WSL_DISTRO") or None
-        codex_wsl = str(raw_codex_wsl).strip() if raw_codex_wsl else None
+        if codex_wsl and any(
+            ".command=" in item and re.search(r'(?:cmd\.exe|powershell\.exe|\.bat"|\.cmd")', item, re.IGNORECASE)
+            for item in mcp_overrides
+        ):
+            print(
+                "WARNING: codex_wsl_distro is active with a Windows MCP command (cmd.exe/.bat/.cmd). "
+                'Set builder.codex_wsl_distro=false in profile.json or pass --codex-wsl-distro "" '
+                "to run native Windows codex.exe for Windows-only MCP servers.",
+                file=sys.stderr,
+            )
         cmd = build_codex_builder_command(
             model=model,
             effort=effort,
@@ -3060,7 +3258,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         agy_mode = str(bcfg.get("agy_mode", "accept-edits"))
         agy_settings = bcfg.get("agy_settings")
         agy_skip = bool(bcfg.get("agy_skip_permissions", False))
-        agy_wsl = bcfg.get("agy_wsl_distro") or os.environ.get("TRIAD_AGY_WSL_DISTRO") or None
+        agy_wsl = _resolve_wsl_distro(None, bcfg, "agy_wsl_distro", "TRIAD_AGY_WSL_DISTRO")
         cmd = build_agy_command(
             model=model,
             effort=effort,
@@ -3072,6 +3270,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             skip_permissions=agy_skip,
             wsl_distro=str(agy_wsl) if agy_wsl else None,
             wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if agy_wsl else None,
+            run_id=run_id if agy_wsl else None,
         )
         stdin_text = json.dumps({"event": "user", "message": {"content": effective_prompt_text}}, ensure_ascii=False) + "\n"
         plan_extra["agy_mode"] = agy_mode
@@ -3503,8 +3702,12 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     readonly_settings: dict[str, Any] | None = None
     plan_extra: dict[str, Any] = {}
     if engine == "codex":
-        raw_codex_wsl = getattr(args, "codex_wsl_distro", None) or rcfg.get("codex_wsl_distro") or os.environ.get("TRIAD_CODEX_WSL_DISTRO") or None
-        codex_wsl = str(raw_codex_wsl).strip() if raw_codex_wsl else None
+        codex_wsl = _resolve_wsl_distro(
+            getattr(args, "codex_wsl_distro", None),
+            rcfg,
+            "codex_wsl_distro",
+            "TRIAD_CODEX_WSL_DISTRO",
+        )
         codex_skip_git = bool(getattr(args, "codex_skip_git_repo_check", False) or rcfg.get("codex_skip_git_repo_check", False))
         cmd = build_codex_command(
             model=model,
@@ -3549,7 +3752,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             plan_extra["image_delivery"] = "prompt_read_tool"
     elif engine == "agy":
         readonly_settings = build_agy_readonly_settings(args.pass_kind)
-        agy_wsl = rcfg.get("agy_wsl_distro") or os.environ.get("TRIAD_AGY_WSL_DISTRO") or None
+        agy_wsl = _resolve_wsl_distro(None, rcfg, "agy_wsl_distro", "TRIAD_AGY_WSL_DISTRO")
         cmd = build_agy_reviewer_command(
             model=model,
             effort=effort,
@@ -3559,6 +3762,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             max_images=max_images,
             wsl_distro=str(agy_wsl) if agy_wsl else None,
             wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if agy_wsl else None,
+            run_id=run_id if agy_wsl else None,
         )
         plan_extra = {
             "readonly_settings": readonly_settings,
@@ -4188,17 +4392,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         from core import install_global as _install_global
     except ImportError:
         import install_global as _install_global  # type: ignore[no-redef]
+    wsl_arg = str(getattr(args, "wsl", None) or "").strip() or None
     report = _install_global.doctor_report(
         workdir=pathlib.Path(args.workdir),
         home=pathlib.Path(args.home) if args.home else None,
-        wsl_distro=getattr(args, "wsl", None),
+        wsl_distro=wsl_arg,
     )
     print(json.dumps(report, indent=2))
     if args.strict:
         skills_ok = all(
             v["exists"] and not v["is_symlink"] for v in report["skills"].values()
         )
-        ok = bool(report["triad_root_exists"] and report["default_profile_exists"] and skills_ok and (not getattr(args, "wsl", None) or report.get("wsl", {}).get("ok")))
+        ok = bool(report["triad_root_exists"] and report["default_profile_exists"] and skills_ok and (not wsl_arg or report.get("wsl", {}).get("ok")))
         return 0 if ok else 1
     return 0 if report["triad_root_exists"] else 1
 
@@ -4344,6 +4549,14 @@ def main(argv: list[str] | None = None) -> int:
     ppb.add_argument("--max-workers", type=int, default=0)
     ppb.add_argument("--no-lock", action="store_true")
     ppb.add_argument("--allow-unowned-writes", action="store_true", default=False)
+    ppb.add_argument("--state-file", default=None, help="Optional persistent workflow state JSON path for checkpoint/cycle_id inheritance")
+    ppb.add_argument("--cycle-id", default="", help="Optional shared cycle identifier forwarded to all parallel workers")
+    ppb.add_argument("--task-id", default="", help="Optional logical task identifier forwarded to all parallel workers")
+    ppb.add_argument("--project-type", default="", help="Optional project domain tag forwarded to all parallel workers")
+    ppb.add_argument("--task-type", default="", help="Optional task category tag forwarded to all parallel workers")
+    ppb.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="", help="Optional complexity tag forwarded to all parallel workers")
+    ppb.add_argument("--harness", default="triad", help="Optional workflow harness label forwarded to all parallel workers")
+    ppb.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag forwarded to all parallel workers")
     ppb.add_argument("--dry-run", action="store_true")
     ppb.set_defaults(func=_cmd_parallel_builders)
 
