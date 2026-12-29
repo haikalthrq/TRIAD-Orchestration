@@ -1550,19 +1550,48 @@ def parse_omp_stream(raw: bytes) -> dict[str, Any]:
     }
 
 
+def _resolve_windows_native_codex(npm_dir: pathlib.Path) -> pathlib.Path | None:
+    """Locate the direct native Windows `codex.exe` inside an npm `@openai/codex` install.
+
+    Invoking `codex.cmd` routes through `cmd.exe`, which splits/mangles `-c` TOML overrides
+    containing spaces, quotes, or brackets (such as inline `mcp_servers.*` args).
+    """
+    pkg_nm = npm_dir / "node_modules" / "@openai" / "codex" / "node_modules"
+    arch = platform.machine().lower()
+    targets = (
+        (("codex-win32-arm64", "aarch64-pc-windows-msvc"), ("codex-win32-x64", "x86_64-pc-windows-msvc"))
+        if arch in ("arm64", "aarch64")
+        else (("codex-win32-x64", "x86_64-pc-windows-msvc"), ("codex-win32-arm64", "aarch64-pc-windows-msvc"))
+    )
+    for pkg, triple in targets:
+        cand = pkg_nm / "@openai" / pkg / "vendor" / triple / "bin" / "codex.exe"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def resolve_executable(name: str, env_override: str = "") -> str:
     if env_override and os.environ.get(env_override):
         return os.environ[env_override]
+    is_win = platform.system() == "Windows"
     found = shutil.which(name)
     if found:
+        if is_win and name == "codex" and pathlib.Path(found).suffix.lower() in (".cmd", ".bat", ".ps1"):
+            native = _resolve_windows_native_codex(pathlib.Path(found).parent)
+            if native is not None:
+                return str(native)
         return found
-    if platform.system() == "Windows":
+    if is_win:
         if name == "claude":
             cand = pathlib.Path.home() / ".local" / "bin" / "claude.exe"
             if cand.exists():
                 return str(cand)
         if name == "codex":
-            cand = pathlib.Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd"
+            npm_dir = pathlib.Path(os.environ.get("APPDATA", "")) / "npm"
+            native = _resolve_windows_native_codex(npm_dir)
+            if native is not None:
+                return str(native)
+            cand = npm_dir / "codex.cmd"
             if cand.exists():
                 return str(cand)
         if name == "agy":
@@ -1731,6 +1760,108 @@ def build_codex_command(
     return cmd
 
 
+def _toml_key(segment: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", segment):
+        return segment
+    return json.dumps(segment)
+
+
+def build_codex_mcp_overrides(
+    *,
+    mcp_servers: dict[str, dict[str, Any]] | None = None,
+    mcp_config: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    auto_approve_tools: bool = True,
+) -> list[str]:
+    """Translate profile `codex_mcp_servers` or standard `mcp_config` JSON into Codex `-c` flags.
+
+    Keeps `--ignore-user-config` isolation intact while injecting only the declared MCP servers,
+    narrowing `enabled_tools` from explicit server specs or `mcp__<server>__<tool>` allowlists,
+    and emitting per-tool `approval_mode="approve"` so `approval_policy="never"` permits
+    explicitly allowlisted MCP tool calls.
+    """
+    servers: dict[str, dict[str, Any]] = {}
+    if isinstance(mcp_servers, dict) and mcp_servers:
+        for sname, spec in mcp_servers.items():
+            if isinstance(spec, dict):
+                servers[str(sname)] = dict(spec)
+    elif mcp_config:
+        cfg_path = pathlib.Path(mcp_config)
+        if cfg_path.is_file():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw_servers = raw.get("mcpServers") or raw.get("mcp_servers") or {}
+            if isinstance(raw_servers, dict):
+                for sname, spec in raw_servers.items():
+                    if isinstance(spec, dict):
+                        servers[str(sname)] = dict(spec)
+
+    if not servers:
+        return []
+
+    allow_by_server: dict[str, list[str]] = {}
+    for entry in (allowed_tools or []):
+        m = re.fullmatch(r"mcp__([^_](?:.*[^_])?)__([A-Za-z0-9_.-]+)", str(entry).strip())
+        if m:
+            allow_by_server.setdefault(m.group(1), []).append(m.group(2))
+
+    deny_by_server: dict[str, set[str]] = {}
+    for entry in (disallowed_tools or []):
+        m = re.fullmatch(r"mcp__([^_](?:.*[^_])?)__([A-Za-z0-9_.-]+)", str(entry).strip())
+        if m:
+            deny_by_server.setdefault(m.group(1), set()).add(m.group(2))
+
+    overrides: list[str] = []
+    for sname, spec in servers.items():
+        prefix = f"mcp_servers.{_toml_key(sname)}"
+        if spec.get("command"):
+            cmd_val = os.path.expandvars(str(spec["command"]))
+            overrides += ["-c", f"{prefix}.command={json.dumps(cmd_val)}"]
+        if spec.get("url"):
+            overrides += ["-c", f"{prefix}.url={json.dumps(str(spec['url']))}"]
+        if isinstance(spec.get("args"), list):
+            expand_args = bool(spec.get("expand_env", False))
+            arg_list = [
+                os.path.expandvars(str(a)) if expand_args else str(a)
+                for a in spec["args"]
+            ]
+            overrides += ["-c", f"{prefix}.args={json.dumps(arg_list)}"]
+        if spec.get("cwd"):
+            cwd_val = os.path.expandvars(str(spec["cwd"]))
+            overrides += ["-c", f"{prefix}.cwd={json.dumps(cwd_val)}"]
+        env_map = spec.get("env")
+        if isinstance(env_map, dict):
+            for ek, ev in env_map.items():
+                overrides += ["-c", f"{prefix}.env.{_toml_key(str(ek))}={json.dumps(str(ev))}"]
+
+        denied = deny_by_server.get(sname, set())
+        explicit_enabled = spec.get("enabled_tools")
+        if isinstance(explicit_enabled, list):
+            enabled_tools = [str(t) for t in explicit_enabled if str(t) not in denied]
+        else:
+            enabled_tools = [t for t in allow_by_server.get(sname, []) if t not in denied]
+
+        if enabled_tools:
+            # Preserve order while deduplicating.
+            deduped = list(dict.fromkeys(enabled_tools))
+            overrides += ["-c", f"{prefix}.enabled_tools={json.dumps(deduped)}"]
+            approval_mode = str(spec.get("tool_approval_mode", "approve")).strip()
+            explicit_approve = spec.get("approve_tools")
+            if isinstance(explicit_approve, list):
+                approve_list = [str(t) for t in explicit_approve if str(t) not in denied]
+            elif auto_approve_tools and approval_mode:
+                approve_list = deduped
+            else:
+                approve_list = []
+            for tool_name in dict.fromkeys(approve_list):
+                overrides += [
+                    "-c",
+                    f"{prefix}.tools.{_toml_key(tool_name)}.approval_mode={json.dumps(approval_mode)}",
+                ]
+
+    return overrides
+
+
 def build_codex_builder_command(
     *,
     model: str,
@@ -1741,6 +1872,11 @@ def build_codex_builder_command(
     ephemeral: bool = True,
     is_windows: bool | None = None,
     codex_exe: str | None = None,
+    mcp_servers: dict[str, dict[str, Any]] | None = None,
+    mcp_config: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    auto_approve_mcp_tools: bool = True,
 ) -> list[str]:
     """Build writable Codex CLI Builder command (`-s workspace-write`)."""
     exe = codex_exe or resolve_executable("codex", "TRIAD_CODEX_EXE")
@@ -1758,6 +1894,13 @@ def build_codex_builder_command(
     ]
     if win:
         cmd += ["-c", 'windows.sandbox="unelevated"']
+    cmd += build_codex_mcp_overrides(
+        mcp_servers=mcp_servers,
+        mcp_config=mcp_config,
+        allowed_tools=allowed_tools,
+        disallowed_tools=disallowed_tools,
+        auto_approve_tools=auto_approve_mcp_tools,
+    )
     cmd += ["-s", "workspace-write"]
     if ephemeral:
         cmd.append("--ephemeral")
@@ -2428,7 +2571,16 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             plan_extra["setting_sources"] = str(setting_sources).strip()
     elif engine == "codex":
         ephemeral = (not args.no_ephemeral) and bool(bcfg.get("codex_ephemeral", True))
-        ignore_cfg = bool(bcfg.get("strict_mcp", True)) and not mcp_cfg
+        codex_mcp_servers = bcfg.get("codex_mcp_servers")
+        auto_approve_mcp = bool(bcfg.get("codex_auto_approve_mcp_tools", True))
+        mcp_overrides = build_codex_mcp_overrides(
+            mcp_servers=codex_mcp_servers if isinstance(codex_mcp_servers, dict) else None,
+            mcp_config=mcp_cfg,
+            allowed_tools=bcfg.get("allowed_tools"),
+            disallowed_tools=bcfg.get("disallowed_tools"),
+            auto_approve_tools=auto_approve_mcp,
+        )
+        ignore_cfg = bool(bcfg.get("strict_mcp", True)) and (bool(mcp_overrides) or not mcp_cfg)
         cmd = build_codex_builder_command(
             model=model,
             effort=effort,
@@ -2436,9 +2588,15 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             out_md=str(run_out_md),
             ignore_user_config=ignore_cfg,
             ephemeral=ephemeral,
+            mcp_servers=codex_mcp_servers if isinstance(codex_mcp_servers, dict) else None,
+            mcp_config=mcp_cfg,
+            allowed_tools=bcfg.get("allowed_tools"),
+            disallowed_tools=bcfg.get("disallowed_tools"),
+            auto_approve_mcp_tools=auto_approve_mcp,
         )
         plan_extra["sandbox"] = "workspace-write"
         plan_extra["ignore_user_config"] = ignore_cfg
+        plan_extra["codex_mcp_inline"] = bool(mcp_overrides)
         plan_extra["ephemeral"] = ephemeral
         plan_extra["disallowed_tools_count"] = 0
     elif engine == "agy":
