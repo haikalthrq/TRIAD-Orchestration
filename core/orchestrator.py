@@ -33,6 +33,11 @@ try:
 except ImportError:
     import auto_profile as _auto_profile  # type: ignore[no-redef]
 
+try:
+    from core import eval_report as _eval_report
+except ImportError:
+    import eval_report as _eval_report  # type: ignore[no-redef]
+
 
 DEFAULT_HIGH_PATTERNS = [
     r"\bredesign from scratch\b",
@@ -1209,6 +1214,7 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
     txt = decode_cli_log(raw)
     init_info: dict[str, Any] = {}
     result_info: dict[str, Any] = {}
+    usage_info: dict[str, Any] = {}
     tool_calls = 0
     save_calls = 0
 
@@ -1236,6 +1242,9 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
                     if "save" in str(block.get("name", "")).lower():
                         save_calls += 1
         elif t == "result":
+            raw_usage = obj.get("usage")
+            if isinstance(raw_usage, dict):
+                usage_info = dict(raw_usage)
             result_info = {
                 "subtype": obj.get("subtype"),
                 "is_error": bool(obj.get("is_error", False)),
@@ -1244,11 +1253,31 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
                 "result": obj.get("result", ""),
             }
 
+    tokens_total: int | None = None
+    if usage_info:
+        if isinstance(usage_info.get("total_tokens"), (int, float)) and not isinstance(usage_info.get("total_tokens"), bool):
+            tokens_total = int(usage_info["total_tokens"])
+        else:
+            parts = [
+                int(usage_info[k])
+                for k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                )
+                if isinstance(usage_info.get(k), (int, float)) and not isinstance(usage_info.get(k), bool)
+            ]
+            if parts:
+                tokens_total = sum(parts)
+
     return {
         "init": init_info,
         "result": result_info,
         "tool_calls": tool_calls,
         "save_calls": save_calls,
+        "tokens": tokens_total,
+        "usage": usage_info,
     }
 
 
@@ -2118,19 +2147,91 @@ def build_omp_reviewer_command(
 def append_ledger(ledger_path: pathlib.Path, entry: dict[str, Any]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     record = {"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(), **entry}
+    if "record_type" not in record:
+        record["record_type"] = "run"
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def inspect_reviewer_ledger_budget(ledger_path: pathlib.Path | None, role_key: str) -> dict[str, int]:
+def _resolve_cycle_id(
+    args: argparse.Namespace,
+    state_file: pathlib.Path | None = None,
+) -> str:
+    """Resolve cycle_id with precedence: explicit --cycle-id > TRIAD_CYCLE_ID env > --state-file."""
+    explicit = str(getattr(args, "cycle_id", "") or "").strip()
+    if explicit:
+        return explicit
+    env_cid = str(os.environ.get("TRIAD_CYCLE_ID", "") or "").strip()
+    if env_cid:
+        return env_cid
+    if state_file and state_file.exists():
+        try:
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                st_cid = str(loaded.get("cycle_id") or "").strip()
+                if st_cid:
+                    return st_cid
+        except (OSError, json.JSONDecodeError):
+            pass
+    return ""
+
+
+def _extract_cycle_telemetry_fields(
+    args: argparse.Namespace,
+    prof: dict[str, Any],
+    *,
+    default_complexity: str | None = None,
+    state_file: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Build optional cross-cycle linkage and stratification fields from CLI flags + env/state + profile."""
+    fields: dict[str, Any] = {"record_type": "run"}
+    cycle_id = _resolve_cycle_id(args, state_file=state_file)
+    task_id = str(getattr(args, "task_id", "") or "").strip()
+    project_type = str(getattr(args, "project_type", "") or "").strip()
+    if not project_type and (cycle_id or task_id):
+        project_type = str(prof.get("name") or "").strip()
+    task_type = str(getattr(args, "task_type", "") or "").strip()
+    complexity = str(getattr(args, "complexity", "") or "").strip().lower()
+    if not complexity and (cycle_id or task_id) and default_complexity:
+        complexity = str(default_complexity).strip().lower()
+    harness = str(getattr(args, "harness", "") or "").strip()
+    billing_mode = str(getattr(args, "billing_mode", "") or "").strip().lower()
+    escalated_from = str(getattr(args, "escalated_from", "") or "").strip().lower()
+
+    if cycle_id:
+        fields["cycle_id"] = cycle_id
+    if task_id:
+        fields["task_id"] = task_id
+    if project_type:
+        fields["project_type"] = project_type
+    if task_type:
+        fields["task_type"] = task_type
+    if complexity:
+        fields["complexity"] = complexity
+    if harness and (harness != "triad" or cycle_id or task_id):
+        fields["harness"] = harness
+    if billing_mode and billing_mode != "unknown":
+        fields["billing_mode"] = billing_mode
+    if escalated_from:
+        fields["escalated_from"] = escalated_from
+    return fields
+
+
+def inspect_reviewer_ledger_budget(
+    ledger_path: pathlib.Path | None,
+    role_key: str,
+    *,
+    cycle_id: str | None = None,
+) -> dict[str, int]:
     """Count prior reviewer passes (same role) and cumulative reviewer tokens in a JSONL ledger.
 
-    A prior run counts toward `role_passes` if it completed (`rc == 0`) or actually spent tokens
-    (`tokens > 0`), so zero-token CLI startup errors do not consume a review slot while mid-run
-    quota/content-filter burns are honestly counted against the pass budget.
+    When `cycle_id` is provided, scopes pass/token budgeting strictly to that cycle so a single
+    shared multi-cycle JSONL ledger never blocks subsequent tasks. Without `cycle_id`, preserves
+    whole-file counting for backward compatibility. `cycle_outcome` events never consume passes.
     """
     if not ledger_path or not ledger_path.exists():
         return {"role_passes": 0, "reviewer_tokens": 0, "total_reviewer_runs": 0}
+    target_cid = str(cycle_id or "").strip()
     role_passes = 0
     reviewer_tokens = 0
     total_reviewer_runs = 0
@@ -2141,6 +2242,12 @@ def inspect_reviewer_ledger_budget(ledger_path: pathlib.Path | None, role_key: s
         try:
             rec = json.loads(s)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("record_type") or "run").strip().lower() == "cycle_outcome":
+            continue
+        if target_cid and str(rec.get("cycle_id") or "").strip() != target_cid:
             continue
         role = str(rec.get("role", ""))
         if not role.startswith("reviewer"):
@@ -2160,35 +2267,8 @@ def inspect_reviewer_ledger_budget(ledger_path: pathlib.Path | None, role_key: s
 
 
 def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
-    if not ledger_path.exists():
-        return {"runs": 0, "total_cost_usd": 0.0, "total_codex_tokens": 0, "by_role": {}}
-    runs = 0
-    total_cost = 0.0
-    total_tokens = 0
-    by_role: dict[str, dict[str, Any]] = {}
-    for line in ledger_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        runs += 1
-        role = str(rec.get("role", "unknown"))
-        bucket = by_role.setdefault(role, {"runs": 0, "cost_usd": 0.0, "tokens": 0, "duration_sec": 0.0})
-        bucket["runs"] += 1
-        c = float(rec.get("cost_usd") or 0.0)
-        tok = int(rec.get("tokens") or 0)
-        dur = float(rec.get("duration_sec") or 0.0)
-        bucket["cost_usd"] = round(bucket["cost_usd"] + c, 6)
-        bucket["tokens"] += tok
-        bucket["duration_sec"] = round(bucket["duration_sec"] + dur, 2)
-        total_cost += c
-        total_tokens += tok
-    return {
-        "runs": runs,
-        "total_cost_usd": round(total_cost, 6),
-        "total_tokens": total_tokens,
-        "total_codex_tokens": total_tokens,
-        "by_role": by_role,
-    }
+    """Single-pass JSONL ledger summary (delegates to eval_report.summarize_ledger_fast)."""
+    return _eval_report.summarize_ledger_fast(ledger_path)
 
 
 def _coerce_bytes(data: bytes | str | None) -> bytes:
@@ -2340,9 +2420,11 @@ def record_workflow_state(state_path: pathlib.Path, summary: dict[str, Any]) -> 
         }
     )
 
+    cycle_id_val = str(summary.get("cycle_id") or state.get("cycle_id") or "").strip() or None
     new_state = {
         "schema_version": 1,
         "updated_at_utc": now_utc,
+        **({"cycle_id": cycle_id_val} if cycle_id_val else {}),
         "workdir": art.get("workdir") or state.get("workdir"),
         "git_root": art.get("git_root") or state.get("git_root"),
         "last_run": stage_entry,
@@ -2661,6 +2743,14 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         plan_extra["ephemeral"] = ephemeral
         plan_extra["disallowed_tools_count"] = 0
 
+    telemetry_fields = _extract_cycle_telemetry_fields(
+        args,
+        effective_prof,
+        default_complexity=routing_tier,
+        state_file=state_file,
+    )
+    telemetry_plan_extra = {k: v for k, v in telemetry_fields.items() if k != "record_type"}
+
     plan = {
         "role": "builder",
         "mode": active_mode,
@@ -2682,6 +2772,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "mechanical_low": mechanical_low,
         "ambiguous_effort": ambiguous_effort,
         "mixed_warning": mixed,
+        **telemetry_plan_extra,
         **plan_extra,
         "command": cmd,
     }
@@ -2695,7 +2786,10 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         except WorkspaceLockError as exc:
             lock_summary = {
                 "role": "builder",
+                "mode": active_mode,
                 "engine": engine,
+                "model": model,
+                "effort": effort,
                 "run_id": run_id,
                 "run_name": args.run_name,
                 "status": "blocked_lock",
@@ -2706,6 +2800,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "lock_path": str(exc.lock_path),
                 "lock_holder": exc.holder,
                 "message": str(exc),
+                **telemetry_fields,
             }
             print(str(exc), file=sys.stderr)
             if args.ledger:
@@ -2756,6 +2851,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "tool_calls": parsed["tool_calls"],
                 "save_calls": parsed["save_calls"],
                 "cost_usd": res.get("cost_usd"),
+                **({"tokens": parsed["tokens"]} if parsed.get("tokens") is not None else {}),
+                **({"usage": parsed["usage"]} if parsed.get("usage") else {}),
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
                 "slash_commands_loaded": parsed["init"].get("slash_commands"),
                 "skills_loaded": parsed["init"].get("skills"),
@@ -2835,9 +2932,13 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
             }
 
+        summary["mode"] = active_mode
         summary["guidance_mode"] = guidance_mode
         if effort_remapped:
             summary["routing_tier"] = routing_tier
+        if summary.get("cost_usd") is not None:
+            summary["api_equivalent_cost_usd"] = summary["cost_usd"]
+        summary.update(telemetry_fields)
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
@@ -2927,8 +3028,10 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     max_images = int(rcfg.get("max_images", 8))
 
     role_key = f"reviewer-{args.pass_kind}"
+    state_file_early = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
+    cycle_id_val = _resolve_cycle_id(args, state_file=state_file_early)
     ledger_path = pathlib.Path(args.ledger) if args.ledger else None
-    ledger_stats = inspect_reviewer_ledger_budget(ledger_path, role_key)
+    ledger_stats = inspect_reviewer_ledger_budget(ledger_path, role_key, cycle_id=cycle_id_val or None)
 
     max_passes_raw = getattr(args, "max_passes", None)
     max_passes = int(rcfg.get("max_passes", DEFAULT_REVIEWER_MAX_PASSES)) if max_passes_raw is None else int(max_passes_raw)
@@ -3094,6 +3197,14 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         if args.pass_kind == "visual":
             plan_extra["image_delivery"] = "prompt_read_tool"
 
+    telemetry_fields = _extract_cycle_telemetry_fields(
+        args,
+        effective_prof,
+        default_complexity=routing_tier,
+        state_file=state_file,
+    )
+    telemetry_plan_extra = {k: v for k, v in telemetry_fields.items() if k != "record_type"}
+
     plan = {
         "role": role_key,
         "engine": engine,
@@ -3125,6 +3236,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "would_block": bool(budget_block_kind),
             "block_kind": budget_block_kind or None,
         },
+        **telemetry_plan_extra,
         **plan_extra,
         "image_count": len(args.images or []),
         "command": cmd,
@@ -3147,6 +3259,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         budget_summary = {
             "role": role_key,
             "engine": engine,
+            "model": model,
+            "effort": effort,
             "run_id": run_id,
             "run_name": args.run_name,
             "scope": effective_scope,
@@ -3163,6 +3277,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "max_ledger_tokens": max_ledger_tokens,
             "ledger": str(ledger_path) if ledger_path else None,
             "message": block_msg,
+            **telemetry_fields,
         }
         if state_file:
             record_workflow_state(state_file, budget_summary)
@@ -3176,6 +3291,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             lock_summary = {
                 "role": role_key,
                 "engine": engine,
+                "model": model,
+                "effort": effort,
                 "run_id": run_id,
                 "run_name": args.run_name,
                 "scope": effective_scope,
@@ -3189,6 +3306,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "lock_path": str(exc.lock_path),
                 "lock_holder": exc.holder,
                 "message": str(exc),
+                **telemetry_fields,
             }
             print(str(exc), file=sys.stderr)
             if args.ledger:
@@ -3325,6 +3443,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "turns": res.get("turns"),
                 "tool_calls": parsed["tool_calls"],
                 "cost_usd": res.get("cost_usd"),
+                **({"tokens": parsed["tokens"]} if parsed.get("tokens") is not None else {}),
+                **({"usage": parsed["usage"]} if parsed.get("usage") else {}),
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
                 "ephemeral": ephemeral,
                 "slash_commands_loaded": parsed["init"].get("slash_commands"),
@@ -3387,6 +3507,9 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         summary["fallback_configured"] = pass_meta["fallback_configured"]
         if effort_remapped:
             summary["routing_tier"] = routing_tier
+        if summary.get("cost_usd") is not None:
+            summary["api_equivalent_cost_usd"] = summary["cost_usd"]
+        summary.update(telemetry_fields)
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
@@ -3539,6 +3662,90 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cycle(args: argparse.Namespace) -> int:
+    action = getattr(args, "cycle_action", None)
+    if action == "record":
+        state_path = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
+        resolved_cid = _resolve_cycle_id(args, state_file=state_path)
+        if not resolved_cid:
+            raise ValueError("cycle_id is required (pass --cycle-id, set TRIAD_CYCLE_ID, or pass --state-file containing cycle_id)")
+        quota_deltas: list[dict[str, Any]] = []
+        if getattr(args, "quota_provider", None) and getattr(args, "quota_window", None):
+            unmeasured = bool(getattr(args, "quota_unmeasured", False))
+            delta_val = None if unmeasured else getattr(args, "quota_delta_pct", None)
+            quota_deltas.append(
+                {
+                    "provider": args.quota_provider,
+                    "window": args.quota_window,
+                    "delta_pct": delta_val,
+                    "measured": (not unmeasured) and (delta_val is not None),
+                    "note": getattr(args, "quota_note", None),
+                }
+            )
+        rec = _eval_report.build_cycle_outcome_record(
+            cycle_id=resolved_cid,
+            task_id=args.task_id,
+            project_type=args.project_type,
+            task_type=args.task_type,
+            complexity=args.complexity or None,
+            harness=args.harness,
+            pass1_verdict=args.pass1_verdict,
+            pass2_verdict=args.pass2_verdict,
+            acceptance=args.acceptance,
+            blocker_kind=args.blocker_kind or None,
+            billing_mode=args.billing_mode,
+            actual_billed_usd=args.actual_billed_usd,
+            subscription_quota_deltas=quota_deltas,
+            notes=args.notes,
+        )
+        _eval_report.append_cycle_outcome(pathlib.Path(args.ledger), rec)
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if action == "list":
+        report = _eval_report.build_evaluation_report(
+            args.ledger,
+            filter_project_type=args.project_type,
+            filter_task_type=args.task_type,
+            filter_complexity=args.complexity or None,
+            filter_harness=args.harness,
+        )
+        out = {
+            "total_cycles": report["summary"]["total_cycles"],
+            "outcome_counts": report["summary"]["outcome_counts"],
+            "unlinked_runs_count": report["data_quality"]["unlinked_runs_count"],
+            "cycles": report["cycles"],
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    raise ValueError(f"Unsupported cycle action: {action!r}")
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    report = _eval_report.build_evaluation_report(
+        args.ledger,
+        min_samples=args.min_samples,
+        directional_samples=args.directional_samples,
+        max_quality_drop=args.max_quality_drop,
+        filter_project_type=args.project_type,
+        filter_task_type=args.task_type,
+        filter_complexity=args.complexity or None,
+        filter_harness=args.harness,
+    )
+    rendered = (
+        _eval_report.render_markdown_report(report)
+        if args.format == "markdown"
+        else (json.dumps(report, indent=2) + "\n")
+    )
+    if args.out:
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    sys.stdout.write(rendered)
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     prof, _, _ = resolve_profile(args.profile, args.workdir) if args.workdir else ({}, "core-defaults", None)
     rep = inspect_workflow_state(
@@ -3647,6 +3854,13 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds (default: profile builder.timeout_sec or 1800; 0 disables)")
     pb.add_argument("--timeout-grace", type=int, default=DEFAULT_TIMEOUT_GRACE_SEC, help="Grace window in seconds between terminate() and kill() on timeout")
     pb.add_argument("--state-file", default=None, help="Optional persistent workflow state JSON path for checkpoint/recovery tracking")
+    pb.add_argument("--cycle-id", default="", help="Optional shared cycle identifier linking Builder, Reviewer Pass 1/Pass 2, and final acceptance outcome")
+    pb.add_argument("--task-id", default="", help="Optional logical task identifier for grouping retries or paired evaluations")
+    pb.add_argument("--project-type", default="", help="Optional project domain tag for stratified evaluation (defaults to active profile name when --cycle-id is set)")
+    pb.add_argument("--task-type", default="", help="Optional task category tag (e.g., bugfix, feature, refactor, visual, geometry, mechanical)")
+    pb.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="", help="Optional task complexity tag (defaults to resolved routing tier when --cycle-id is set)")
+    pb.add_argument("--harness", default="triad", help="Optional workflow harness label for stratified comparison (default: triad)")
+    pb.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag (unknown, subscription, api, mixed)")
     pb.add_argument("--ledger", default=None)
     pb.add_argument("--dry-run", action="store_true")
     pb.set_defaults(func=_cmd_builder)
@@ -3703,6 +3917,13 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds (default: profile reviewer.timeout_sec or 900; 0 disables)")
     pr.add_argument("--timeout-grace", type=int, default=DEFAULT_TIMEOUT_GRACE_SEC, help="Grace window in seconds between terminate() and kill() on timeout")
     pr.add_argument("--state-file", default=None, help="Optional persistent workflow state JSON path for checkpoint/recovery tracking")
+    pr.add_argument("--cycle-id", default="", help="Optional shared cycle identifier linking Builder, Reviewer Pass 1/Pass 2, and final acceptance outcome (also scopes reviewer pass/token budgets to this cycle)")
+    pr.add_argument("--task-id", default="", help="Optional logical task identifier for grouping retries or paired evaluations")
+    pr.add_argument("--project-type", default="", help="Optional project domain tag for stratified evaluation (defaults to active profile name when --cycle-id is set)")
+    pr.add_argument("--task-type", default="", help="Optional task category tag (e.g., bugfix, feature, refactor, visual, geometry, mechanical)")
+    pr.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="", help="Optional task complexity tag (defaults to resolved routing tier when --cycle-id is set)")
+    pr.add_argument("--harness", default="triad", help="Optional workflow harness label for stratified comparison (default: triad)")
+    pr.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag (unknown, subscription, api, mixed)")
     pr.add_argument("--ledger", default=None)
     pr.add_argument("--dry-run", action="store_true")
     pr.set_defaults(func=_cmd_reviewer)
@@ -3720,6 +3941,53 @@ def main(argv: list[str] | None = None) -> int:
     pl = sub.add_parser("ledger", help="Summarize JSONL cost/token telemetry ledger")
     pl.add_argument("--ledger", required=True)
     pl.set_defaults(func=_cmd_ledger)
+
+    pcyc = sub.add_parser("cycle", help="Record explicit cycle review verdicts/acceptance outcomes or list linked cycles")
+    pcyc_sub = pcyc.add_subparsers(dest="cycle_action", required=True)
+
+    pcyc_rec = pcyc_sub.add_parser("record", help="Append an explicit cycle_outcome record linking Pass 1/Pass 2 verdicts and final acceptance")
+    pcyc_rec.add_argument("--ledger", required=True, help="Path to JSONL telemetry ledger")
+    pcyc_rec.add_argument("--cycle-id", default="", help="Shared cycle identifier (or inherit from TRIAD_CYCLE_ID env / --state-file)")
+    pcyc_rec.add_argument("--state-file", default=None, help="Optional workflow state JSON to inherit cycle_id from when --cycle-id is omitted")
+    pcyc_rec.add_argument("--task-id", default=None, help="Optional logical task identifier")
+    pcyc_rec.add_argument("--project-type", default=None, help="Optional project domain tag")
+    pcyc_rec.add_argument("--task-type", default=None, help="Optional task category tag")
+    pcyc_rec.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pcyc_rec.add_argument("--harness", default=None, help="Optional workflow harness label (e.g., triad, solo)")
+    pcyc_rec.add_argument("--pass1-verdict", choices=list(_eval_report.PASS_VERDICTS), default="not_applicable")
+    pcyc_rec.add_argument("--pass2-verdict", choices=list(_eval_report.PASS_VERDICTS), default="unknown")
+    pcyc_rec.add_argument("--acceptance", choices=list(_eval_report.ACCEPTANCE_STATUSES), required=True)
+    pcyc_rec.add_argument("--blocker-kind", default="", help="Optional blocker category (e.g., quota_exceeded, tool_error, timeout)")
+    pcyc_rec.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown")
+    pcyc_rec.add_argument("--actual-billed-usd", type=float, default=None, help="Optional actual invoice spend in USD (kept strictly separate from API-equivalent estimates)")
+    pcyc_rec.add_argument("--quota-provider", default=None, help="Optional subscription provider label (e.g., claude, codex, antigravity)")
+    pcyc_rec.add_argument("--quota-window", default=None, help="Optional quota window label (e.g., 5h, weekly)")
+    pcyc_rec.add_argument("--quota-delta-pct", type=float, default=None, help="Optional percentage points consumed (start_remaining - end_remaining)")
+    pcyc_rec.add_argument("--quota-unmeasured", action="store_true", help="Mark quota delta as unmeasured (e.g., window reset occurred mid-cycle)")
+    pcyc_rec.add_argument("--quota-note", default=None, help="Optional quota measurement note")
+    pcyc_rec.add_argument("--notes", default=None, help="Optional short sanitized outcome note")
+    pcyc_rec.set_defaults(func=_cmd_cycle)
+
+    pcyc_list = pcyc_sub.add_parser("list", help="List linked Builder-Reviewer cycles from one or more JSONL ledgers")
+    pcyc_list.add_argument("--ledger", action="append", required=True, help="Path to JSONL telemetry ledger (repeatable)")
+    pcyc_list.add_argument("--project-type", default=None)
+    pcyc_list.add_argument("--task-type", default=None)
+    pcyc_list.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pcyc_list.add_argument("--harness", default=None)
+    pcyc_list.set_defaults(func=_cmd_cycle)
+
+    pev = sub.add_parser("eval", help="Generate a read-only local workflow telemetry evaluation & advisory report")
+    pev.add_argument("--ledger", action="append", required=True, help="Path to JSONL telemetry ledger (repeatable)")
+    pev.add_argument("--format", choices=["json", "markdown"], default="json")
+    pev.add_argument("--min-samples", type=int, default=_eval_report.DEFAULT_MIN_SAMPLES, help="Minimum resolved non-blocked samples per config before emitting an advisory candidate (default: 5)")
+    pev.add_argument("--directional-samples", type=int, default=_eval_report.DEFAULT_DIRECTIONAL_SAMPLES, help="Minimum resolved samples across >=2 peers for 'directional' confidence (default: 15)")
+    pev.add_argument("--max-quality-drop", type=float, default=_eval_report.DEFAULT_MAX_QUALITY_DROP, help="Maximum acceptance-rate drop vs best peer allowed for efficiency ranking (default: 0.10)")
+    pev.add_argument("--project-type", default=None)
+    pev.add_argument("--task-type", default=None)
+    pev.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pev.add_argument("--harness", default=None)
+    pev.add_argument("--out", default=None, help="Optional output file path for the rendered report (does NOT modify profile.json)")
+    pev.set_defaults(func=_cmd_eval)
 
     pst = sub.add_parser("status", help="Inspect persistent workflow state JSON and verify reviewer artifact freshness")
     pst.add_argument("--state-file", required=True, help="Path to persistent workflow state JSON written by --state-file")
