@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -4335,6 +4336,467 @@ class TestCrossCycleTelemetryAndEvalReport(unittest.TestCase):
                     ])
             self.assertEqual(rc_env, 0)
             self.assertEqual(json.loads(buf_env.getvalue())["cycle_id"], "cyc_env_99")
+
+
+class TestCodexWslAndParallelBuilders(unittest.TestCase):
+    def _capture_main(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = orchestrator.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_build_codex_builder_command_wsl_bridge(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cmd = orchestrator.build_codex_builder_command(
+                model="test-model", effort="low", workdir="D:\\repo", out_md="C:\\out\\b.md",
+                is_windows=True, wsl_distro="Debian", wsl_cwd="/mnt/d/repo",
+                skip_git_repo_check=True, run_id="run-123",
+            )
+        self.assertEqual(cmd[:6], ["wsl", "-d", "Debian", "--cd", "/mnt/d/repo", "-e"])
+        self.assertIn("-lc", cmd)
+        wrapped = " ".join(cmd)
+        self.assertIn("TRIAD_RUN_ID=run-123", wrapped)
+        self.assertIn("/mnt/d/repo", wrapped)
+        self.assertIn("/mnt/c/out/b.md", wrapped)
+        self.assertIn("--skip-git-repo-check", wrapped)
+        self.assertIn("codex", wrapped)
+        self.assertNotIn("codex.exe", wrapped)
+        self.assertNotIn('windows.sandbox="unelevated"', wrapped)
+
+    def test_build_codex_reviewer_command_wsl_translates_images(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cmd = orchestrator.build_codex_command(
+                model="test-model", effort="low", workdir="D:\\repo", out_md="C:\\out\\r.md",
+                pass_kind="visual", images=["D:\\shots\\one.png", "C:\\shots\\two.png"],
+                is_windows=True, wsl_distro="Debian", wsl_cwd="/mnt/d/repo",
+            )
+        wrapped = " ".join(cmd)
+        self.assertIn("/mnt/d/shots/one.png", wrapped)
+        self.assertIn("/mnt/c/shots/two.png", wrapped)
+        self.assertIn("-s read-only", wrapped)
+        self.assertNotIn("windows.sandbox=\"unelevated\"", wrapped)
+
+    def test_builder_cli_codex_wsl_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "brief.md"
+            prompt.write_text("Make a small change.", encoding="utf-8")
+            rc, plan = self._capture_main([
+                "builder", "--engine", "codex", "--codex-wsl-distro", "Debian",
+                "--codex-skip-git-repo-check", "--prompt", str(prompt), "--workdir", str(root),
+                "--out-dir", str(root / "out"), "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(plan["wsl_distro"], "Debian")
+        self.assertIn("wsl", " ".join(plan["command"]).lower())
+
+    def test_builder_cli_codex_native_without_wsl_does_not_invoke_wsl(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td, "USERPROFILE": td}, clear=True):
+            root = pathlib.Path(td)
+            prompt = root / "brief.md"
+            prompt.write_text("Make a small change.", encoding="utf-8")
+            rc, plan = self._capture_main([
+                "builder", "--engine", "codex", "--prompt", str(prompt), "--workdir", str(root),
+                "--out-dir", str(root / "out"), "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("wsl_distro", plan)
+        self.assertNotEqual(plan["command"][0], "wsl")
+        self.assertNotIn("None", plan["command"])
+
+    def test_codex_wsl_resolves_relative_paths_before_translation(self) -> None:
+        builder = orchestrator.build_codex_builder_command(
+            model="test-model", effort="low", workdir="sub/dir", out_md="rel/out.md",
+            wsl_distro="Debian", is_windows=True,
+        )
+        reviewer = orchestrator.build_codex_command(
+            model="test-model", effort="low", workdir="sub/dir", out_md="rel/r.md",
+            pass_kind="visual", images=["rel/img.png"], wsl_distro="Debian", is_windows=True,
+        )
+        for command, expected_flags in ((builder, ("-C", "-o")), (reviewer, ("-C", "-o", "-i"))):
+            wrapped = " ".join(command)
+            for flag in expected_flags:
+                match = __import__("re").search(rf"(?:^| ){flag} ([^ ]+)", wrapped)
+                self.assertIsNotNone(match, wrapped)
+                value = match.group(1)  # type: ignore[union-attr]
+                self.assertTrue(value.startswith("/"), value)
+                self.assertNotIn("\\", value)
+            self.assertNotIn("\\", command[command.index("--cd") + 1])
+            self.assertTrue(command[command.index("--cd") + 1].startswith("/"))
+
+    def test_codex_wsl_ignores_windows_triad_codex_exe_env(self) -> None:
+        with mock.patch.dict(os.environ, {"TRIAD_CODEX_EXE": r"C:\tools\codex.exe"}):
+            command = orchestrator.build_codex_builder_command(
+                model="test-model", effort="low", workdir="/repo", out_md="/out.md",
+                wsl_distro="Debian", is_windows=True,
+            )
+        self.assertIn("codex", command)
+        self.assertNotIn("codex.exe", command)
+
+    def test_cleanup_wsl_run_processes_rejects_unsafe_run_id_and_parses_killed(self) -> None:
+        unsafe = orchestrator.cleanup_wsl_run_processes("Debian", "x; touch nope")
+        self.assertFalse(unsafe["ok"])
+        with mock.patch.object(orchestrator.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="KILLED:1234\n", stderr="")):
+            result = orchestrator.cleanup_wsl_run_processes("Debian", "run-123")
+        self.assertTrue(result["ok"])
+        self.assertIn(1234, result.get("killed", []))
+
+    def test_run_cli_subprocess_timeout_triggers_wsl_cleanup(self) -> None:
+        with mock.patch.object(orchestrator.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 1)), \
+             mock.patch.object(orchestrator, "cleanup_wsl_run_processes", return_value={"ok": True}) as cleanup:
+            orchestrator._run_cli_subprocess(
+                ["codex"], input_bytes=b"", cwd=".", timeout_sec=1, wsl_distro="Debian", wsl_run_id="run-123",
+            )
+        cleanup.assert_called_once_with("Debian", "run-123")
+
+    def test_validate_parallel_shards_disjoint_and_overlap_and_protected(self) -> None:
+        validate = orchestrator.validate_parallel_shards
+        good = [{"name": "a", "prompt": "p.md", "owned_files": ["src/a.py"]}, {"name": "b", "prompt": "p.md", "owned_files": ["docs/b.md"]}]
+        self.assertEqual(len(validate(good)), 2)
+        invalid = [
+            [{"name": "a", "prompt": "p.md", "owned_files": ["same"]}, {"name": "b", "prompt": "p.md", "owned_files": ["same"]}],
+            [{"name": "a", "prompt": "p.md", "owned_files": ["src/"]}, {"name": "b", "prompt": "p.md", "owned_files": ["src/a.py"]}],
+            [{"name": "a", "prompt": "p.md", "owned_files": ["src/*.py"]}, {"name": "b", "prompt": "p.md", "owned_files": ["src/foo.py"]}],
+            [{"name": "a", "prompt": "p.md", "owned_files": ["../x"]}],
+        ]
+        for shards in invalid:
+            with self.subTest(shards=shards), self.assertRaises(ValueError):
+                validate(shards)
+        with self.assertRaises(ValueError):
+            validate([{"name": "a", "prompt": "p.md", "owned_files": ["config/secret.json"]}], protected_paths=["config/"])
+        with self.subTest(reason="missing prompt"), self.assertRaises(ValueError):
+            validate([{"name": "a", "owned_files": ["src/a.py"]}])
+
+    def test_audit_parallel_mutations(self) -> None:
+        audit = orchestrator.audit_parallel_mutations
+        self.assertEqual(audit(["src/a.py", "src/b.py"], ["src/*.py"]), [])
+        self.assertEqual(audit(["z.txt", "a.txt", "src/a.py"], ["src/**"]), ["a.txt", "z.txt"])
+
+    def test_overlap_scope_audit_and_worker_name_edge_cases(self) -> None:
+        overlap = orchestrator.patterns_overlap
+        for left, right in [
+            ("a/*.py", "**/x.py"), ("src/*/x.py", "src/a/"), ("src//a.py", "src/a.py"),
+            ("src/./a.py", "src/a.py"), ("Src/a.py", "src/a.py"), ("lib", "lib/a b.py"),
+        ]:
+            with self.subTest(left=left, right=right):
+                self.assertTrue(overlap(left, right))
+        for left, right in (("src/*.py", "src/*.md"), ("src/a.py", "src/b.py")):
+            with self.subTest(left=left, right=right):
+                self.assertFalse(overlap(left, right))
+
+        for pattern in (".", "C:foo", "../x", "/abs"):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                orchestrator.normalize_owned_pattern(pattern)
+        audit = orchestrator.audit_parallel_mutations
+        self.assertEqual(audit(["src/deep/x.py"], ["src/*.py"]), ["src/deep/x.py"])
+        self.assertEqual(audit(["lib/a b.py"], ["lib"]), [])
+
+        validate = orchestrator.validate_parallel_shards
+        for name in (".", "..", ".hidden", "a."):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate([{"name": name, "prompt": "p", "owned_files": ["src/a.py"]}])
+        with self.assertRaises(ValueError):
+            validate([
+                {"name": "A", "prompt": "p", "owned_files": ["src/a.py"]},
+                {"name": "a", "prompt": "p", "owned_files": ["src/b.py"]},
+            ])
+        accepted = validate([{"name": "file-prompt", "prompt_file": "prompt.md", "owned_files": ["src/a.py"]}])
+        self.assertEqual(accepted[0]["prompt_file"], "prompt.md")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "one", "prompt": "p", "owned_files": ["src/a.py"]},
+            ]}), encoding="utf-8")
+            rc, report = self._capture_main([
+                "parallel-builders", "--manifest", str(manifest), "--out-dir", str(root),
+                "--workdir", str(root), "--dry-run",
+            ])
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["status"], "invalid_manifest")
+
+    def test_parallel_builders_cli_dry_run_and_invalid_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "one", "owned_files": ["src/one.py"], "prompt": "one"},
+                {"name": "two", "owned_files": ["src/two.py"], "prompt": "two"},
+            ]}), encoding="utf-8")
+            rc, plan = self._capture_main(["parallel-builders", "--manifest", str(manifest), "--out-dir", str(root / "out"), "--workdir", str(root), "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(plan["role"], "parallel-builders")
+            self.assertTrue(plan["dry_run"])
+            self.assertEqual(len(plan["workers"]), 2)
+            self.assertEqual(plan["owned_files_union"], ["src/one.py", "src/two.py"])
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "one", "owned_files": ["src/"]}, {"name": "two", "owned_files": ["src/two.py"]},
+            ]}), encoding="utf-8")
+            rc, report = self._capture_main(["parallel-builders", "--manifest", str(manifest), "--out-dir", str(root / "out"), "--workdir", str(root), "--dry-run"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["status"], "invalid_manifest")
+
+    def test_parallel_builders_long_inline_prompt_over_255_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "long-prompt", "owned_files": ["src/long.py"], "prompt": "x" * 600},
+            ]}), encoding="utf-8")
+            rc, plan = self._capture_main([
+                "parallel-builders", "--manifest", str(manifest), "--out-dir", str(root / "out"),
+                "--workdir", str(root), "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(plan["role"], "parallel-builders")
+        self.assertEqual(len(plan["workers"]), 1)
+        self.assertEqual(plan["workers"][0]["role"], "builder")
+        self.assertNotIn("error_kind", plan["workers"][0])
+
+    def test_parallel_builders_live_in_scope_and_scope_violation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            manifest = root / "manifest.json"
+            out = root / "out"
+            ledger = root / "ledger.jsonl"
+            p1 = root / "p1.md"
+            p2 = root / "p2.md"
+            p1.write_text("update docs", encoding="utf-8")
+            p2.write_text("update docs", encoding="utf-8")
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "one", "engine": "codex", "owned_files": ["one.txt"], "prompt": str(p1)},
+                {"name": "two", "engine": "codex", "owned_files": ["two.txt"], "prompt": str(p2)},
+            ]}), encoding="utf-8")
+            def edit_owned(cmd, **kwargs):
+                out_path = pathlib.Path(cmd[cmd.index("-o") + 1])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text("done\n", encoding="utf-8")
+                (root / ("one.txt" if "one" in str(cmd) else "two.txt")).write_text("ok", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n120\n", stderr=b"")
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=edit_owned):
+                rc, report = self._capture_main(["parallel-builders", "--manifest", str(manifest), "--out-dir", str(out), "--workdir", str(root), "--ledger", str(ledger)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(report["status"], "completed")
+            self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 2)
+            (root / "one.txt").unlink(missing_ok=True)
+            (root / "two.txt").unlink(missing_ok=True)
+            def edit_unowned(cmd, **kwargs):
+                out_path = pathlib.Path(cmd[cmd.index("-o") + 1])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text("done\n", encoding="utf-8")
+                (root / "unowned.txt").write_text("bad", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n120\n", stderr=b"")
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=edit_unowned):
+                rc, report = self._capture_main(["parallel-builders", "--manifest", str(manifest), "--out-dir", str(out), "--workdir", str(root)])
+        self.assertEqual(rc, 4)
+        self.assertEqual(report["status"], "scope_violation")
+        self.assertIn("unowned.txt", report["out_of_scope_files"])
+
+    def test_parallel_builders_worker_exception_still_emits_json_and_scope_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "one", "engine": "codex", "owned_files": ["one.txt"], "prompt": "one"},
+                {"name": "two", "engine": "codex", "owned_files": ["two.txt"], "prompt": "two"},
+            ]}), encoding="utf-8")
+
+            def mixed_result(cmd, **kwargs):
+                if "one" in str(cmd):
+                    out_path = pathlib.Path(cmd[cmd.index("-o") + 1])
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text("done\n", encoding="utf-8")
+                    (root / "one.txt").write_text("owned\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+                raise OSError("boom")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=mixed_result):
+                rc, report = self._capture_main([
+                    "parallel-builders", "--manifest", str(manifest), "--out-dir", str(root / "out"),
+                    "--workdir", str(root),
+                ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["status"], "partial_failure")
+        self.assertEqual(len(report["workers"]), 2)
+        self.assertEqual(sorted(worker["rc"] for worker in report["workers"]), [0, 1])
+
+    def test_check_wsl_toolchain_and_doctor_wsl_strict(self) -> None:
+        complete = install_global.check_wsl_toolchain("Debian", runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="\n".join([f"TOOL:{t}:/usr/bin/{t}" for t in install_global.WSL_RECOMMENDED_TOOLS] + ["PERLIO:OK"]) + "\n", stderr=""))
+        self.assertTrue(complete["ok"])
+        missing = install_global.check_wsl_toolchain("Debian", runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="\n".join([f"TOOL:{t}:MISSING" if t == "rg" else f"TOOL:{t}:/usr/bin/{t}" for t in install_global.WSL_RECOMMENDED_TOOLS] + ["PERLIO:MISSING"]) + "\n", stderr=""))
+        self.assertFalse(missing["ok"])
+        self.assertIn("rg", missing["missing"])
+        self.assertTrue(any("PerlIO" in str(item) for item in missing["missing"]))
+        self.assertIn("ripgrep", missing["install_hint"])
+        self.assertIn("perl", missing["install_hint"])
+        with mock.patch.object(install_global, "doctor_report", return_value={"triad_root_exists": True, "default_profile_exists": True, "skills": {}, "wsl": {"ok": True}}):
+            self.assertEqual(orchestrator.main(["doctor", "--wsl", "Debian", "--strict"]), 0)
+        with mock.patch.object(install_global, "doctor_report", return_value={"triad_root_exists": True, "default_profile_exists": True, "skills": {}, "wsl": {"ok": False}}):
+            self.assertEqual(orchestrator.main(["doctor", "--wsl", "Debian", "--strict"]), 1)
+
+    def test_check_wsl_toolchain_unavailable_distro_returns_empty_missing(self) -> None:
+        unavailable = install_global.check_wsl_toolchain(
+            "MissingDistro",
+            runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 1, stdout="", stderr="There is no distribution with the supplied name.",
+            ),
+        )
+        self.assertFalse(unavailable["available"])
+        self.assertFalse(unavailable["ok"])
+        self.assertEqual(unavailable["missing"], [])
+        self.assertIsNone(unavailable["install_hint"])
+        launch_error = install_global.check_wsl_toolchain(
+            "MissingDistro", runner=lambda *a, **k: (_ for _ in ()).throw(OSError("wsl missing")),
+        )
+        self.assertFalse(launch_error["available"])
+        self.assertFalse(launch_error["ok"])
+        self.assertEqual(launch_error["missing"], [])
+        self.assertIsNone(launch_error["install_hint"])
+
+    def test_pr19_review_fixes_wsl_opt_out_agy_run_id_globs_telemetry_and_cache_ignore(self) -> None:
+        # 1. Glob fixes: char-class overlap & bare '**'
+        self.assertTrue(orchestrator.patterns_overlap("file_[12].py", "file_[23].py"))
+        self.assertFalse(orchestrator.patterns_overlap("file_[12].py", "file_[12].ts"))
+        self.assertTrue(orchestrator._owned_pattern_matches_file("**", "src/a.py"))
+        self.assertTrue(orchestrator._owned_pattern_matches_file("**", "root.txt"))
+
+        # 2. agy WSL command builders propagate run_id into TRIAD_RUN_ID for timeout cleanup
+        agy_b_cmd = orchestrator.build_agy_command(
+            model="gemini-3-pro", effort="medium", wsl_distro="Debian", wsl_cwd="/mnt/d/repo", run_id="agy-b-1",
+        )
+        self.assertIn("TRIAD_RUN_ID=agy-b-1", " ".join(agy_b_cmd))
+        agy_r_cmd = orchestrator.build_agy_reviewer_command(
+            model="gemini-3-pro", effort="medium", pass_kind="binary", settings_path="/mnt/d/ro.json",
+            wsl_distro="Debian", wsl_cwd="/mnt/d/repo", run_id="agy-r-2",
+        )
+        self.assertIn("TRIAD_RUN_ID=agy-r-2", " ".join(agy_r_cmd))
+
+        # 3. cleanup_wsl_run_processes guards sleep with [ -n "$pids" ]
+        captured_cleanup_cmd: list[list[str]] = []
+        def _fake_cleanup(cmd, **kwargs):
+            captured_cleanup_cmd.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        with mock.patch.object(orchestrator.subprocess, "run", side_effect=_fake_cleanup):
+            orchestrator.cleanup_wsl_run_processes("Debian", "run-clean-1")
+        self.assertIn('[ -n "$pids" ] && sleep', captured_cleanup_cmd[0][-1])
+
+        # 4. doctor_report treats whitespace/empty --wsl "" as unset
+        rep_empty_wsl = install_global.doctor_report(workdir=REPO_ROOT, wsl_distro="   ")
+        self.assertNotIn("wsl", rep_empty_wsl)
+
+        # 5. Profile codex_wsl_distro=false & CLI --codex-wsl-distro "" opt out of global TRIAD_CODEX_WSL_DISTRO
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            brief = root / "brief.md"
+            brief.write_text("Fix local widget.\n", encoding="utf-8")
+            mcp_json = root / "mcp.json"
+            mcp_json.write_text(json.dumps({
+                "mcpServers": {
+                    "Demo": {"command": "python3", "args": ["-m", "demo"], "cwd": r"C:\DemoRepo\sub"}
+                }
+            }), encoding="utf-8")
+            mcp_wsl_flags = orchestrator.build_codex_mcp_overrides(
+                mcp_config=str(mcp_json), allowed_tools=["mcp__Demo__ping"], wsl_translate=True,
+            )
+            self.assertIn('mcp_servers.Demo.cwd="/mnt/c/DemoRepo/sub"', mcp_wsl_flags)
+
+            opt_out_prof = root / "opt_out.json"
+            opt_out_prof.write_text(json.dumps({
+                "name": "native-win-mcp",
+                "builder": {"engine": "codex", "default_model": "gpt-6.3-astra", "codex_wsl_distro": False},
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TRIAD_CODEX_WSL_DISTRO": "Debian"}, clear=False):
+                rc1, plan1 = self._capture_main([
+                    "builder", "--profile", str(opt_out_prof), "--workdir", str(root),
+                    "--prompt", str(brief), "--out-dir", str(root / "o1"), "--dry-run",
+                ])
+                self.assertEqual(rc1, 0)
+                self.assertNotIn("wsl_distro", plan1)
+                self.assertNotEqual(plan1["command"][0], "wsl")
+
+                # Explicit CLI --codex-wsl-distro "" also forces native Windows even with env var
+                rc2, plan2 = self._capture_main([
+                    "builder", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--profile", str(REPO_ROOT / "examples/generic-code-repo/profile.json"),
+                    "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "o2"), "--dry-run",
+                ])
+                self.assertEqual(rc2, 0)
+                self.assertNotIn("wsl_distro", plan2)
+                self.assertNotEqual(plan2["command"][0], "wsl")
+
+            # 6. parallel-builders forwards PR #18 cycle telemetry flags to all workers
+            manifest = root / "par.json"
+            manifest.write_text(json.dumps({"workers": [
+                {"name": "w1", "engine": "codex", "owned_files": ["a.py"], "prompt": "edit a"},
+                {"name": "w2", "engine": "codex", "owned_files": ["b.py"], "prompt": "edit b"},
+            ]}), encoding="utf-8")
+            rc_p, plan_p = self._capture_main([
+                "parallel-builders", "--manifest", str(manifest), "--out-dir", str(root / "pout"),
+                "--workdir", str(root), "--cycle-id", "cyc_par_7", "--task-type", "feature",
+                "--complexity", "medium", "--dry-run",
+            ])
+            self.assertEqual(rc_p, 0)
+            self.assertEqual(plan_p["cycle_id"], "cyc_par_7")
+            for w in plan_p["workers"]:
+                self.assertEqual(w["cycle_id"], "cyc_par_7")
+                self.assertEqual(w["task_type"], "feature")
+                self.assertEqual(w["complexity"], "medium")
+
+            # 7. Real Git repo: ignored cache dirs (__pycache__, node_modules) do NOT false-positive,
+            # while non-cache ignored secret files (.env) ARE still caught as scope_violation!
+            git_repo = root / "git_par"
+            git_repo.mkdir()
+            subprocess.run(["git", "init"], cwd=git_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=git_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=git_repo, check=True, capture_output=True)
+            (git_repo / ".gitignore").write_text("__pycache__/\nnode_modules/\n.env\n", encoding="utf-8")
+            (git_repo / "owned.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=git_repo, check=True, capture_output=True)
+
+            g_manifest = root / "g_manifest.json"
+            g_manifest.write_text(json.dumps({"workers": [
+                {"name": "w1", "engine": "codex", "owned_files": ["owned.py"], "prompt": "update owned.py"},
+            ]}), encoding="utf-8")
+
+            def _edit_owned_plus_cache(cmd, **kwargs):
+                out_path = pathlib.Path(cmd[cmd.index("-o") + 1])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text("done\n", encoding="utf-8")
+                (git_repo / "owned.py").write_text("x = 2\n", encoding="utf-8")
+                (git_repo / "__pycache__").mkdir(exist_ok=True)
+                (git_repo / "__pycache__" / "owned.cpython-314.pyc").write_bytes(b"\x00\x01")
+                (git_repo / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+                (git_repo / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n100\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_edit_owned_plus_cache):
+                rc_ok, rep_ok = self._capture_main([
+                    "parallel-builders", "--manifest", str(g_manifest),
+                    "--out-dir", str(root / "g_out_ok"), "--workdir", str(git_repo),
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(rep_ok["status"], "completed")
+            self.assertEqual(rep_ok["out_of_scope_files"], [])
+            self.assertEqual(rep_ok["scope_audit_mode"], "shared_workdir_union")
+
+            def _edit_owned_plus_env(cmd, **kwargs):
+                out_path = pathlib.Path(cmd[cmd.index("-o") + 1])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text("done\n", encoding="utf-8")
+                (git_repo / "owned.py").write_text("x = 3\n", encoding="utf-8")
+                (git_repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n100\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_edit_owned_plus_env):
+                rc_env_bad, rep_env_bad = self._capture_main([
+                    "parallel-builders", "--manifest", str(g_manifest),
+                    "--out-dir", str(root / "g_out_bad"), "--workdir", str(git_repo),
+                ])
+            self.assertEqual(rc_env_bad, 4)
+            self.assertEqual(rep_env_bad["status"], "scope_violation")
+            self.assertIn(".env", rep_env_bad["out_of_scope_files"])
 
 
 class TestRepoHygiene(unittest.TestCase):
