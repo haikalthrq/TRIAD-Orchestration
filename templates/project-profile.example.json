@@ -62,7 +62,7 @@
         "high"
       ]
     },
-    "timeout_sec": 600,
+    "guidance_mode": "directed",
     "ephemeral": true,
     "no_shell": false,
     "omp_allow_bash": false,

@@ -280,10 +280,14 @@ def get_investigator_isolation_info(
         )
         read_only_enforced = True
     elif engine == "agy":
+        perm_note = (
+            "deny command(*), write_file/mcp/web"
+            if no_shell
+            else "allow command(*), deny write_file/mcp/web"
+        )
         notes = (
-            "--mode plan --sandbox + ephemeral deny settings (write_file/mcp/web"
-            + ("/command" if no_shell else "")
-            + ") + TRIAD post-run mutation check."
+            f"--mode plan --sandbox + ephemeral settings ({perm_note}) "
+            "+ TRIAD post-run mutation check."
         )
         read_only_enforced = True
     elif engine == "omp":
@@ -327,6 +331,8 @@ DEFAULT_REVIEWER_MAX_LEDGER_TOKENS = 250_000
 DEFAULT_BUILDER_TIMEOUT_SEC = 1800
 DEFAULT_REVIEWER_TIMEOUT_SEC = 900
 DEFAULT_INVESTIGATOR_TIMEOUT_SEC = 600
+DEFAULT_DIRECTED_INVESTIGATOR_TIMEOUT_SEC = 300
+DEFAULT_DIRECTED_INVESTIGATOR_MAX_QUERIES = 3
 DEFAULT_TIMEOUT_GRACE_SEC = 10
 
 _REAL_SUBPROCESS_RUN = subprocess.run
@@ -359,6 +365,32 @@ def build_directed_builder_guard(
         f"Run at most {sanity} quick sanity check(s) on the listed verification command. "
         f"If it fails, make at most {retries} focused repair attempt(s) and re-check once; "
         "if still failing or blocked, STOP immediately and report the exact failure output and changed files without looping."
+    )
+
+
+def resolve_investigator_guidance_mode(cli_mode: str | None, icfg: dict[str, Any] | None) -> str:
+    """Resolve investigator execution style: 'autonomous' (default) or 'directed' (anti-loop read-only)."""
+    raw = cli_mode if cli_mode is not None and str(cli_mode).strip() else (icfg or {}).get("guidance_mode")
+    mode = str(raw or "autonomous").strip().lower()
+    if mode not in BUILDER_GUIDANCE_MODES:
+        raise ValueError(
+            f"Invalid investigator guidance_mode {mode!r}: expected one of {BUILDER_GUIDANCE_MODES}"
+        )
+    return mode
+
+
+def build_directed_investigator_guard(
+    *,
+    max_queries: int = DEFAULT_DIRECTED_INVESTIGATOR_MAX_QUERIES,
+) -> str:
+    """Return a concise, model-agnostic anti-loop read-only system guard for directed Investigator passes."""
+    queries = max(1, int(max_queries))
+    return (
+        "SYSTEM GUARD: DIRECTED INVESTIGATION MODE (anti-loop, STRICTLY READ-ONLY). "
+        f"Answer ONLY the named questions/targets in at most {queries} batched read-only commands/scripts. "
+        "Do NOT modify, create, or delete any files, and do NOT free-roam, repeat identical queries, or overthink. "
+        "If any target is missing or unverifiable, state it explicitly and STOP immediately. "
+        "Return a compact evidence-backed summary with exact file:line references."
     )
 
 
@@ -625,6 +657,8 @@ def resolve_investigator_config(
         "effort_range",
         "effort_ranges",
         "timeout_sec",
+        "guidance_mode",
+        "directed_max_queries",
         "ephemeral",
         "codex_wsl_distro",
         "agy_wsl_distro",
@@ -635,7 +669,9 @@ def resolve_investigator_config(
     )
     cfg: dict[str, Any] = {k: merged[k] for k in allowed_keys if k in merged}
     cfg["engine"] = str(merged.get("engine") or default_engine).strip().lower() or "codex"
-    cfg["timeout_sec"] = merged.get("timeout_sec", DEFAULT_INVESTIGATOR_TIMEOUT_SEC)
+    timeout_sec_explicit = "timeout_sec" in merged and merged["timeout_sec"] is not None
+    cfg["timeout_sec_explicit"] = timeout_sec_explicit
+    cfg["timeout_sec"] = merged["timeout_sec"] if timeout_sec_explicit else DEFAULT_INVESTIGATOR_TIMEOUT_SEC
     cfg["ephemeral"] = bool(merged.get("ephemeral", True))
     cfg["no_shell"] = bool(merged.get("no_shell", False))
     cfg["omp_allow_bash"] = bool(merged.get("omp_allow_bash", False))
@@ -806,7 +842,8 @@ def build_agy_readonly_settings(pass_kind: str, *, no_shell: bool = False) -> di
     deny = ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
     if pass_kind == "visual" or no_shell:
         deny.append("command(*)")
-    return {"permissions": {"deny": deny}}
+        return {"permissions": {"deny": deny}}
+    return {"permissions": {"allow": ["command(*)"], "deny": deny}}
 
 
 @dataclasses.dataclass
@@ -4567,6 +4604,50 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
     raw_inv = prof.get("investigator")
     fallback_configured = isinstance(raw_inv, dict) and isinstance(raw_inv.get("fallback"), dict) and bool(raw_inv.get("fallback"))
     icfg = resolve_investigator_config(prof, use_fallback=use_fallback)
+    try:
+        guidance_mode = resolve_investigator_guidance_mode(
+            getattr(args, "guidance_mode", None), icfg
+        )
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {
+                    "role": "investigator",
+                    "status": "invalid_guidance_mode",
+                    "rc": 2,
+                    "is_error": True,
+                    "error_kind": "invalid_guidance_mode",
+                    "message": str(exc),
+                },
+                indent=2,
+            )
+        )
+        return 2
+    raw_mq = icfg.get("directed_max_queries")
+    if raw_mq is None:
+        directed_max_queries = DEFAULT_DIRECTED_INVESTIGATOR_MAX_QUERIES
+    else:
+        try:
+            if isinstance(raw_mq, bool):
+                raise ValueError("bool is not allowed")
+            directed_max_queries = int(raw_mq)
+            if directed_max_queries < 1:
+                raise ValueError("must be >= 1")
+        except (TypeError, ValueError) as exc:
+            print(
+                json.dumps(
+                    {
+                        "role": "investigator",
+                        "status": "invalid_config",
+                        "rc": 2,
+                        "is_error": True,
+                        "error_kind": "invalid_directed_max_queries",
+                        "message": f"Invalid investigator.directed_max_queries ({raw_mq!r}): {exc}",
+                    },
+                    indent=2,
+                )
+            )
+            return 2
     effective_prof = {**prof, "investigator": icfg}
     prompt_path = pathlib.Path(args.prompt)
     prompt_resolved = prompt_path.resolve()
@@ -4665,12 +4746,18 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
 
     ws_lock = WorkspaceLock(str(workdir_path), role=role_key, engine=engine, run_id=run_id)
     use_lock = not bool(getattr(args, "no_lock", False))
-    timeout_raw = getattr(args, "timeout", None)
-    timeout_sec = (
-        float(icfg.get("timeout_sec", DEFAULT_INVESTIGATOR_TIMEOUT_SEC))
-        if timeout_raw is None
-        else float(timeout_raw)
+    default_timeout = (
+        DEFAULT_DIRECTED_INVESTIGATOR_TIMEOUT_SEC
+        if guidance_mode == "directed"
+        else DEFAULT_INVESTIGATOR_TIMEOUT_SEC
     )
+    timeout_raw = getattr(args, "timeout", None)
+    if timeout_raw is not None:
+        timeout_sec = float(timeout_raw)
+    elif icfg.get("timeout_sec_explicit") and icfg.get("timeout_sec") is not None:
+        timeout_sec = float(icfg["timeout_sec"])
+    else:
+        timeout_sec = float(default_timeout)
     timeout_grace = float(getattr(args, "timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC))
     state_file = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
     ledger_path = pathlib.Path(args.ledger) if args.ledger else None
@@ -4777,6 +4864,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
             "effort_decision": effort_decision_payload,
             "run_id": run_id,
             "run_name": args.run_name,
+            "guidance_mode": guidance_mode,
             "timeout_sec": timeout_sec,
             "ephemeral": ephemeral,
             "no_shell": no_shell,
@@ -4803,6 +4891,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
                 "effort": effort,
                 "run_id": run_id,
                 "run_name": args.run_name,
+                "guidance_mode": guidance_mode,
                 "status": "blocked_lock",
                 "rc": 3,
                 "raw_rc": None,
@@ -4865,6 +4954,11 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
             "Do NOT edit files, call MCP tools, touch memory vaults, or mutate workspace state. "
             f"{shell_note} Return concise, evidence-backed findings directly."
         )
+        if guidance_mode == "directed":
+            directed_guard = build_directed_investigator_guard(
+                max_queries=directed_max_queries,
+            )
+            guard = f"{directed_guard}\n\n{guard}"
         if engine == "agy":
             assert readonly_settings is not None
             agy_settings_file.write_text(json.dumps(readonly_settings, indent=2) + "\n", encoding="utf-8")
@@ -4960,6 +5054,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
             "engine": engine,
             "run_id": run_id,
             "run_name": args.run_name,
+            "guidance_mode": guidance_mode,
             "model": model,
             "effort": effort,
             "raw_rc": raw_rc,
@@ -5407,6 +5502,11 @@ def main(argv: list[str] | None = None) -> int:
     pinv.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
     pinv.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
     pinv.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
+    pinv.add_argument(
+        "--guidance-mode",
+        default=None,
+        help="Investigator execution style: 'autonomous' (default) or 'directed' (strict anti-loop read-only guard with 300s default timeout)",
+    )
     pinv.add_argument("--use-fallback", action="store_true", help="Apply the profile's configured investigator.fallback")
     pinv.add_argument("--timeout", type=float, default=None, help="Wall-clock timeout in seconds (default: profile investigator.timeout_sec or 600; 0 disables)")
     pinv.add_argument("--timeout-grace", type=float, default=DEFAULT_TIMEOUT_GRACE_SEC, help="Grace window in seconds between terminate() and kill() on timeout")

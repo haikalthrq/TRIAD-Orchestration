@@ -1216,13 +1216,17 @@ class TestMultiEngineRoleSwapping(unittest.TestCase):
         self.assertEqual(cmd_r[cmd_r.index("--settings") + 1], "/tmp/ro.settings.json")
         self.assertNotIn("--dangerously-skip-permissions", cmd_r)
 
-        vis_deny = orchestrator.build_agy_readonly_settings("visual")["permissions"]["deny"]
-        bin_deny = orchestrator.build_agy_readonly_settings("binary")["permissions"]["deny"]
+        vis_settings = orchestrator.build_agy_readonly_settings("visual")
+        bin_settings = orchestrator.build_agy_readonly_settings("binary")
+        vis_deny = vis_settings["permissions"]["deny"]
+        bin_deny = bin_settings["permissions"]["deny"]
         self.assertIn("write_file(*)", vis_deny)
         self.assertIn("mcp(*)", vis_deny)
         self.assertIn("command(*)", vis_deny)
+        self.assertNotIn("command(*)", vis_settings["permissions"].get("allow", []))
         self.assertIn("write_file(*)", bin_deny)
         self.assertNotIn("command(*)", bin_deny)
+        self.assertEqual(bin_settings["permissions"].get("allow"), ["command(*)"])
 
         with self.assertRaises(ValueError):
             orchestrator.build_agy_reviewer_command(
@@ -5373,8 +5377,308 @@ class TestInvestigatorRole(unittest.TestCase):
             ])
             self.assertEqual(rc, 0)
             self.assertIsInstance(dec, dict)
-            self.assertIn(dec["effort"], {"low", "medium", "high", "xhigh", "max"})
+            self.assertEqual(dec["effort"], "medium")
             self.assertTrue(dec.get("reason"))
+
+            short_brief = pathlib.Path(td) / "q_low.md"
+            short_brief.write_text("Check README docs typo.\n", encoding="utf-8")
+            rc_low, dec_low = self._capture_main([
+                "classify", "--role", "investigator", "--prompt", str(short_brief),
+            ])
+            self.assertEqual(rc_low, 0)
+            self.assertIsInstance(dec_low, dict)
+            self.assertEqual(dec_low["effort"], "low")
+            self.assertTrue(dec_low.get("reason"))
+
+    def test_investigator_directed_guidance_mode_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out_dir = root / "out"
+            brief = repo / "q.md"
+            orig_prompt = "Trace why config loading fails.\n"
+            brief.write_text(orig_prompt, encoding="utf-8")
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({
+                "name": "inv-directed-test",
+                "investigator": {"engine": "codex", "default_model": "gpt-6.3-astra"},
+            }), encoding="utf-8")
+
+            # Directed default timeout = 300.0
+            rc_dir, plan_dir = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "d"),
+                "--guidance-mode", "directed", "--dry-run",
+            ])
+            self.assertEqual(rc_dir, 0)
+            self.assertEqual(plan_dir["guidance_mode"], "directed")
+            self.assertEqual(plan_dir["timeout_sec"], 300.0)
+
+            # Autonomous default timeout = 600.0
+            rc_auto, plan_auto = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "a"),
+                "--guidance-mode", "autonomous", "--dry-run",
+            ])
+            self.assertEqual(rc_auto, 0)
+            self.assertEqual(plan_auto["guidance_mode"], "autonomous")
+            self.assertEqual(plan_auto["timeout_sec"], 600.0)
+
+            # Explicit --timeout 180 overrides directed default
+            rc_ov, plan_ov = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "o"),
+                "--guidance-mode", "directed", "--timeout", "180", "--dry-run",
+            ])
+            self.assertEqual(rc_ov, 0)
+            self.assertEqual(plan_ov["guidance_mode"], "directed")
+            self.assertEqual(plan_ov["timeout_sec"], 180.0)
+
+            # Mocked execution prepends directed guard to stdin without modifying prompt file
+            captured_inputs: list[str] = []
+
+            def _capture_stdin(cmd, **kwargs):
+                inp = kwargs.get("input")
+                if isinstance(inp, bytes):
+                    inp = inp.decode("utf-8", errors="replace")
+                captured_inputs.append(inp or "")
+                if isinstance(cmd, list) and "-o" in cmd:
+                    p = pathlib.Path(cmd[cmd.index("-o") + 1])
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("report\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n50\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_capture_stdin):
+                rc_run, res_run = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--profile", str(profile), "--workdir", str(repo),
+                    "--prompt", str(brief), "--out-dir", str(out_dir / "run"),
+                    "--guidance-mode", "directed", "--no-lock",
+                ])
+            self.assertEqual(rc_run, 0)
+            self.assertEqual(res_run.get("guidance_mode"), "directed")
+            self.assertEqual(len(captured_inputs), 1)
+            self.assertIn("DIRECTED INVESTIGATION MODE (anti-loop", captured_inputs[0])
+            self.assertEqual(brief.read_text(encoding="utf-8"), orig_prompt)
+
+            # Shipped template and default global profile resolve directed -> 300.0s, autonomous -> 600.0s
+            from core import install_global
+
+            shipped_profile = REPO_ROOT / "templates/project-profile.example.json"
+            global_profile = root / "global_profile.json"
+            global_profile.write_text(json.dumps(install_global.default_global_profile_dict()), encoding="utf-8")
+            for prof_label, prof_path in (("shipped", shipped_profile), ("global", global_profile)):
+                rc_pd, plan_pd = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--profile", str(prof_path), "--workdir", str(repo),
+                    "--prompt", str(brief), "--out-dir", str(out_dir / f"{prof_label}_d"),
+                    "--dry-run",
+                ])
+                self.assertEqual(rc_pd, 0, prof_label)
+                self.assertEqual(plan_pd["guidance_mode"], "directed", prof_label)
+                self.assertEqual(plan_pd["timeout_sec"], 300.0, prof_label)
+
+                rc_pa, plan_pa = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--profile", str(prof_path), "--workdir", str(repo),
+                    "--prompt", str(brief), "--out-dir", str(out_dir / f"{prof_label}_a"),
+                    "--guidance-mode", "autonomous", "--dry-run",
+                ])
+                self.assertEqual(rc_pa, 0, prof_label)
+                self.assertEqual(plan_pa["guidance_mode"], "autonomous", prof_label)
+                self.assertEqual(plan_pa["timeout_sec"], 600.0, prof_label)
+
+            # Omitted --guidance-mode with minimal/empty profile defaults to autonomous (600.0s)
+            min_profile = root / "minimal.json"
+            min_profile.write_text(json.dumps({"name": "minimal"}), encoding="utf-8")
+            rc_min, plan_min = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(min_profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "min"),
+                "--dry-run",
+            ])
+            self.assertEqual(rc_min, 0)
+            self.assertEqual(plan_min["guidance_mode"], "autonomous")
+            self.assertEqual(plan_min["timeout_sec"], 600.0)
+
+            # Invalid CLI --guidance-mode and invalid profile guidance_mode both fail with rc == 2
+            rc_bad_cli, res_bad_cli = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "bad_cli"),
+                "--guidance-mode", "bogus", "--dry-run",
+            ])
+            self.assertEqual(rc_bad_cli, 2)
+            self.assertEqual(res_bad_cli.get("error_kind"), "invalid_guidance_mode")
+
+            bad_mode_profile = root / "bad_mode.json"
+            bad_mode_profile.write_text(json.dumps({
+                "name": "bad-mode",
+                "investigator": {"engine": "codex", "guidance_mode": "bogus"},
+            }), encoding="utf-8")
+            rc_bad_prof, res_bad_prof = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(bad_mode_profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "bad_prof"),
+                "--dry-run",
+            ])
+            self.assertEqual(rc_bad_prof, 2)
+            self.assertEqual(res_bad_prof.get("error_kind"), "invalid_guidance_mode")
+
+            # Malformed directed_max_queries fails early in --dry-run; None falls back to 3
+            bad_mq_profile = root / "bad_mq.json"
+            bad_mq_profile.write_text(json.dumps({
+                "name": "bad-mq",
+                "investigator": {
+                    "engine": "codex",
+                    "guidance_mode": "directed",
+                    "directed_max_queries": "abc",
+                },
+            }), encoding="utf-8")
+            rc_bad_mq, res_bad_mq = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(bad_mq_profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "bad_mq"),
+                "--dry-run",
+            ])
+            self.assertEqual(rc_bad_mq, 2)
+            self.assertEqual(res_bad_mq.get("error_kind"), "invalid_directed_max_queries")
+
+            none_mq_profile = root / "none_mq.json"
+            none_mq_profile.write_text(json.dumps({
+                "name": "none-mq",
+                "investigator": {
+                    "engine": "codex",
+                    "default_model": "gpt-6.3-astra",
+                    "guidance_mode": "directed",
+                    "directed_max_queries": None,
+                },
+            }), encoding="utf-8")
+            captured_inputs.clear()
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_capture_stdin):
+                rc_none_mq, res_none_mq = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--profile", str(none_mq_profile), "--workdir", str(repo),
+                    "--prompt", str(brief), "--out-dir", str(out_dir / "none_mq"),
+                    "--no-lock",
+                ])
+            self.assertEqual(rc_none_mq, 0)
+            self.assertEqual(res_none_mq.get("guidance_mode"), "directed")
+            self.assertIn("3", captured_inputs[0].split("\n", 3)[0])
+
+            # Profile-sourced guidance_mode, explicit profile timeout_sec precedence,
+            # fallback inheritance, and persistence in both meta_json and ledger.jsonl
+            prec_profile = root / "prec.json"
+            prec_profile.write_text(json.dumps({
+                "name": "prec-test",
+                "investigator": {
+                    "engine": "codex",
+                    "default_model": "gpt-6.3-astra",
+                    "guidance_mode": "directed",
+                    "timeout_sec": 450,
+                    "fallback": {
+                        "engine": "codex",
+                        "default_model": "gpt-6.3-astra",
+                    },
+                },
+            }), encoding="utf-8")
+            rc_prec, plan_prec = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--profile", str(prec_profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "prec"),
+                "--dry-run",
+            ])
+            self.assertEqual(rc_prec, 0)
+            self.assertEqual(plan_prec["guidance_mode"], "directed")
+            self.assertEqual(plan_prec["timeout_sec"], 450.0)
+
+            rc_fb, plan_fb = self._capture_main([
+                "investigator", "--codex-wsl-distro", "",
+                "--profile", str(prec_profile), "--workdir", str(repo),
+                "--prompt", str(brief), "--out-dir", str(out_dir / "fb"),
+                "--use-fallback", "--dry-run",
+            ])
+            self.assertEqual(rc_fb, 0)
+            self.assertTrue(plan_fb["using_fallback"])
+            self.assertEqual(plan_fb["guidance_mode"], "directed")
+            self.assertEqual(plan_fb["timeout_sec"], 450.0)
+
+            ledger_file = out_dir / "ledger.jsonl"
+            captured_inputs.clear()
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_capture_stdin):
+                rc_pers, res_pers = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--profile", str(prec_profile), "--workdir", str(repo),
+                    "--prompt", str(brief), "--out-dir", str(out_dir / "pers"),
+                    "--ledger", str(ledger_file), "--no-lock",
+                ])
+            self.assertEqual(rc_pers, 0)
+            self.assertEqual(res_pers["guidance_mode"], "directed")
+            meta_data = json.loads(pathlib.Path(res_pers["meta_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(meta_data["guidance_mode"], "directed")
+            ledger_rows = [json.loads(line) for line in ledger_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(ledger_rows), 1)
+            self.assertEqual(ledger_rows[0]["guidance_mode"], "directed")
+
+    def test_agy_readonly_settings_allow_command_headless(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            brief = repo / "q.md"
+            brief.write_text("Inspect logs.\n", encoding="utf-8")
+
+            # Default AGY investigator (shell allowed)
+            rc_sh, plan_sh = self._capture_main([
+                "investigator", "--engine", "agy", "--agy-wsl-distro", "",
+                "--workdir", str(repo), "--prompt", str(brief),
+                "--out-dir", str(root / "sh"), "--dry-run",
+            ])
+            self.assertEqual(rc_sh, 0)
+            perms_sh = plan_sh["readonly_settings"]["permissions"]
+            self.assertEqual(perms_sh.get("allow"), ["command(*)"])
+            self.assertIn("write_file(*)", perms_sh.get("deny", []))
+            self.assertNotIn("command(*)", perms_sh.get("deny", []))
+
+            # AGY investigator with --no-shell denies command(*)
+            rc_ns, plan_ns = self._capture_main([
+                "investigator", "--engine", "agy", "--agy-wsl-distro", "",
+                "--workdir", str(repo), "--prompt", str(brief),
+                "--out-dir", str(root / "ns"), "--no-shell", "--dry-run",
+            ])
+            self.assertEqual(rc_ns, 0)
+            perms_ns = plan_ns["readonly_settings"]["permissions"]
+            self.assertIn("command(*)", perms_ns.get("deny", []))
+            self.assertNotIn("command(*)", perms_ns.get("allow", []))
+
+    def test_investigator_only_failed_cycle_is_incomplete(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            orchestrator.append_ledger(lp, {
+                "run_id": "inv_only_fail",
+                "record_type": "investigator_run",
+                "role": "investigator",
+                "non_blocking": True,
+                "cycle_id": "inv_only_1",
+                "engine": "codex",
+                "model": "gpt-6.3-astra",
+                "effort": "low",
+                "tokens": 1200,
+                "duration_sec": 5.0,
+                "status": "failed",
+                "is_error": True,
+                "rc": 2,
+            })
+            loaded = eval_report.load_ledger_records([lp])
+            agg = eval_report.aggregate_cycles(loaded)
+            cyc = next(c for c in agg["cycles"] if c["cycle_id"] == "inv_only_1")
+            self.assertEqual(cyc["outcome_category"], "incomplete")
 
     def test_wrapper_and_template_sanity(self) -> None:
         ps1_text = (REPO_ROOT / "core/invoke_agents.ps1").read_text(encoding="utf-8")
@@ -5382,7 +5686,8 @@ class TestInvestigatorRole(unittest.TestCase):
         inv_section = ps1_text.split("function Invoke-TriadInvestigator", 1)[1].split("\nfunction ", 1)[0]
         self.assertIn("--codex-wsl-distro=", inv_section)
         self.assertIn("--agy-wsl-distro=", inv_section)
-        for param_name in ("-StateFile", "-RunId", "-TimeoutGrace", "-CodexSkipGitRepoCheck"):
+        self.assertIn("--guidance-mode", inv_section)
+        for param_name in ("-StateFile", "-RunId", "-TimeoutGrace", "-CodexSkipGitRepoCheck", "-GuidanceMode"):
             self.assertIn(param_name.lstrip("-"), inv_section)
         tmpl = json.loads((REPO_ROOT / "templates/project-profile.example.json").read_text(encoding="utf-8"))
         self.assertIn("investigator", tmpl)

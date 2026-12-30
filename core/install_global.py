@@ -106,7 +106,7 @@ def default_global_profile_dict() -> dict[str, Any]:
             },
             "effort_range": ["low", "high"],
             "effort_ranges": {"codex": ["low", "high"]},
-            "timeout_sec": 600,
+            "guidance_mode": "directed",
             "ephemeral": True,
             "no_shell": False,
             "omp_allow_bash": False,

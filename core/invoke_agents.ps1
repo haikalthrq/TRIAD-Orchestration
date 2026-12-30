@@ -141,6 +141,7 @@ function Invoke-TriadInvestigator {
         [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
         [ValidateSet('','low','medium','high','xhigh','max')][string]$Effort = '',
         [ValidateSet('','low','medium','high','xhigh')][string]$EscalatedFrom = '',
+        [ValidateSet('','autonomous','directed')][string]$GuidanceMode = '',
         [switch]$UseFallback,
         [switch]$NoShell,
         [switch]$OmpAllowInvestigatorBash,
@@ -170,6 +171,7 @@ function Invoke-TriadInvestigator {
     if ($Model)                    { $pyArgs += @('--model', $Model) }
     if ($Effort)                   { $pyArgs += @('--effort', $Effort) }
     if ($EscalatedFrom)            { $pyArgs += @('--escalated-from', $EscalatedFrom) }
+    if ($GuidanceMode)             { $pyArgs += @('--guidance-mode', $GuidanceMode) }
     if ($UseFallback)              { $pyArgs += '--use-fallback' }
     if ($NoShell)                  { $pyArgs += '--no-shell' }
     if ($OmpAllowInvestigatorBash) { $pyArgs += '--omp-allow-investigator-bash' }
