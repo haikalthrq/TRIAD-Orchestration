@@ -129,6 +129,71 @@ function Invoke-TriadReviewer {
     & python @pyArgs
 }
 
+function Invoke-TriadInvestigator {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$PromptFile,
+        [Parameter(Mandatory)][string]$OutDir,
+        [string]$Workdir = '.',
+        [string]$Profile = '',
+        [ValidateSet('','claude','codex','agy','omp')][string]$Engine = '',
+        [string]$Model = '',
+        [ValidateSet('auto','micro','standard','heavy')][string]$Tier = 'auto',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Effort = '',
+        [ValidateSet('','low','medium','high','xhigh')][string]$EscalatedFrom = '',
+        [switch]$UseFallback,
+        [switch]$NoShell,
+        [switch]$OmpAllowInvestigatorBash,
+        [string]$CodexWslDistro = '',
+        [string]$AgyWslDistro = '',
+        [switch]$CodexSkipGitRepoCheck,
+        [Nullable[int]]$Timeout = $null,
+        [Nullable[double]]$TimeoutGrace = $null,
+        [string]$StateFile = '',
+        [string]$RunId = '',
+        [string]$RunName = 'investigator',
+        [string]$CycleId = '',
+        [string]$TaskId = '',
+        [string]$ProjectType = '',
+        [string]$TaskType = '',
+        [ValidateSet('','low','medium','high','xhigh','max')][string]$Complexity = '',
+        [string]$Harness = '',
+        [ValidateSet('','unknown','subscription','api','mixed')][string]$BillingMode = '',
+        [string]$Ledger = '',
+        [switch]$NoEphemeral,
+        [switch]$NoLock,
+        [switch]$DryRun
+    )
+    $pyArgs = @($script:OrchestratorPy, 'investigator', '--prompt', $PromptFile, '--out-dir', $OutDir, '--workdir', $Workdir, '--tier', $Tier, '--run-name', $RunName)
+    if ($Profile)                  { $pyArgs += @('--profile', $Profile) }
+    if ($Engine)                   { $pyArgs += @('--engine', $Engine) }
+    if ($Model)                    { $pyArgs += @('--model', $Model) }
+    if ($Effort)                   { $pyArgs += @('--effort', $Effort) }
+    if ($EscalatedFrom)            { $pyArgs += @('--escalated-from', $EscalatedFrom) }
+    if ($UseFallback)              { $pyArgs += '--use-fallback' }
+    if ($NoShell)                  { $pyArgs += '--no-shell' }
+    if ($OmpAllowInvestigatorBash) { $pyArgs += '--omp-allow-investigator-bash' }
+    if ($PSBoundParameters.ContainsKey('CodexWslDistro')) { $pyArgs += "--codex-wsl-distro=$CodexWslDistro" }
+    if ($PSBoundParameters.ContainsKey('AgyWslDistro'))   { $pyArgs += "--agy-wsl-distro=$AgyWslDistro" }
+    if ($CodexSkipGitRepoCheck)    { $pyArgs += '--codex-skip-git-repo-check' }
+    if ($null -ne $Timeout)        { $pyArgs += @('--timeout', "$Timeout") }
+    if ($null -ne $TimeoutGrace)   { $pyArgs += @('--timeout-grace', "$TimeoutGrace") }
+    if ($StateFile)                { $pyArgs += @('--state-file', $StateFile) }
+    if ($RunId)                    { $pyArgs += @('--run-id', $RunId) }
+    if ($CycleId)                  { $pyArgs += @('--cycle-id', $CycleId) }
+    if ($TaskId)                   { $pyArgs += @('--task-id', $TaskId) }
+    if ($ProjectType)              { $pyArgs += @('--project-type', $ProjectType) }
+    if ($TaskType)                 { $pyArgs += @('--task-type', $TaskType) }
+    if ($Complexity)               { $pyArgs += @('--complexity', $Complexity) }
+    if ($Harness)                  { $pyArgs += @('--harness', $Harness) }
+    if ($BillingMode)              { $pyArgs += @('--billing-mode', $BillingMode) }
+    if ($Ledger)                   { $pyArgs += @('--ledger', $Ledger) }
+    if ($NoEphemeral)              { $pyArgs += '--no-ephemeral' }
+    if ($NoLock)                   { $pyArgs += '--no-lock' }
+    if ($DryRun)                   { $pyArgs += '--dry-run' }
+    & python @pyArgs
+}
+
 function Invoke-TriadEval {
     [CmdletBinding()]
     param(

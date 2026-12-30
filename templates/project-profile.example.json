@@ -31,6 +31,46 @@
     "max_ledger_tokens": 250000,
     "max_images": 6
   },
+  "investigator": {
+    "engine": "codex",
+    "default_model": "gpt-6.3-astra",
+    "models": {
+      "claude": "claude-sonnet-4-6",
+      "codex": "gpt-6.3-astra",
+      "agy": "gemini-4-neon-high",
+      "omp": "default"
+    },
+    "effort_range": [
+      "low",
+      "high"
+    ],
+    "effort_ranges": {
+      "claude": [
+        "low",
+        "high"
+      ],
+      "codex": [
+        "low",
+        "high"
+      ],
+      "agy": [
+        "low",
+        "high"
+      ],
+      "omp": [
+        "low",
+        "high"
+      ]
+    },
+    "timeout_sec": 600,
+    "ephemeral": true,
+    "no_shell": false,
+    "omp_allow_bash": false,
+    "fallback": {
+      "engine": "claude",
+      "default_model": "claude-sonnet-4-6"
+    }
+  },
   "effort_signals": {
     "low": [
       "\\bcopy\\b",

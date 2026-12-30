@@ -4799,6 +4799,596 @@ class TestCodexWslAndParallelBuilders(unittest.TestCase):
             self.assertIn(".env", rep_env_bad["out_of_scope_files"])
 
 
+class TestInvestigatorRole(unittest.TestCase):
+    def _capture_main(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = orchestrator.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_dry_run_all_engines_readonly_and_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            brief = root / "investigate.md"
+            brief.write_text("Trace the root cause across multiple modules and logs.\n", encoding="utf-8")
+            profile = REPO_ROOT / "templates/project-profile.example.json"
+
+            # Claude default + --no-shell
+            rc_c, plan_c = self._capture_main([
+                "investigator", "--engine", "claude", "--profile", str(profile),
+                "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "c"),
+                "--no-shell", "--dry-run",
+            ])
+            self.assertEqual(rc_c, 0)
+            self.assertEqual(plan_c["role"], "investigator")
+            self.assertTrue(plan_c["dry_run"])
+            self.assertIn("--safe-mode", plan_c["command"])
+            self.assertIn("plan", plan_c["command"])
+            self.assertIn("--disallowedTools", plan_c["command"])
+            dis_idx = plan_c["command"].index("--disallowedTools")
+            self.assertIn("Bash", plan_c["command"][dis_idx + 1])
+
+            # Codex native read-only
+            rc_x, plan_x = self._capture_main([
+                "investigator", "--engine", "codex", "--profile", str(profile),
+                "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "x"),
+                "--codex-wsl-distro", "", "--dry-run",
+            ])
+            self.assertEqual(rc_x, 0)
+            self.assertEqual(plan_x["role"], "investigator")
+            self.assertIn("-s", plan_x["command"])
+            self.assertEqual(plan_x["command"][plan_x["command"].index("-s") + 1], "read-only")
+
+            # Codex WSL wrapping
+            with mock.patch.dict(os.environ, {}, clear=True):
+                rc_xw, plan_xw = self._capture_main([
+                    "investigator", "--engine", "codex", "--profile", str(profile),
+                    "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "xw"),
+                    "--codex-wsl-distro", "Debian", "--dry-run",
+                ])
+            self.assertEqual(rc_xw, 0)
+            self.assertEqual(plan_xw["wsl_distro"], "Debian")
+            self.assertEqual(plan_xw["command"][:3], ["wsl", "-d", "Debian"])
+
+            # AGY native + --no-shell denies command(*) in CLI dry-run output
+            rc_a, plan_a = self._capture_main([
+                "investigator", "--engine", "agy", "--profile", str(profile),
+                "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "a"),
+                "--agy-wsl-distro", "", "--no-shell", "--dry-run",
+            ])
+            self.assertEqual(rc_a, 0)
+            self.assertIn("--mode", plan_a["command"])
+            self.assertEqual(plan_a["command"][plan_a["command"].index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", plan_a["command"])
+            self.assertIn("command(*)", plan_a["readonly_settings"]["permissions"]["deny"])
+
+            # AGY WSL wrapping
+            with mock.patch.dict(os.environ, {}, clear=True):
+                rc_aw, plan_aw = self._capture_main([
+                    "investigator", "--engine", "agy", "--profile", str(profile),
+                    "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "aw"),
+                    "--agy-wsl-distro", "Debian", "--dry-run",
+                ])
+            self.assertEqual(rc_aw, 0)
+            self.assertEqual(plan_aw["wsl_distro"], "Debian")
+            self.assertEqual(plan_aw["command"][:3], ["wsl", "-d", "Debian"])
+
+            # OMP default: read,grep,glob (no bash)
+            rc_o, plan_o = self._capture_main([
+                "investigator", "--engine", "omp", "--profile", str(profile),
+                "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "o"),
+                "--dry-run",
+            ])
+            self.assertEqual(rc_o, 0)
+            tools_idx = plan_o["command"].index("--tools")
+            self.assertEqual(plan_o["command"][tools_idx + 1], "read,grep,glob")
+
+            # OMP opt-in --omp-allow-investigator-bash
+            rc_ob, plan_ob = self._capture_main([
+                "investigator", "--engine", "omp", "--profile", str(profile),
+                "--workdir", str(root), "--prompt", str(brief), "--out-dir", str(root / "ob"),
+                "--omp-allow-investigator-bash", "--dry-run",
+            ])
+            self.assertEqual(rc_ob, 0)
+            tools_idx_b = plan_ob["command"].index("--tools")
+            self.assertIn("bash", plan_ob["command"][tools_idx_b + 1].split(","))
+
+    def test_legacy_profile_without_investigator_backward_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            legacy_prof = root / "legacy.profile.json"
+            legacy_prof.write_text(json.dumps({
+                "name": "legacy-repo",
+                "builder": {"engine": "claude", "default_model": "claude-sonnet-4-6"},
+                "reviewer": {
+                    "engine": "codex",
+                    "default_model": "custom-rev-model",
+                    "codex_wsl_distro": "Debian",
+                },
+            }), encoding="utf-8")
+            brief = root / "q.md"
+            brief.write_text("Quick lookup of config path.\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                rc, plan = self._capture_main([
+                    "investigator", "--profile", str(legacy_prof),
+                    "--workdir", str(root), "--prompt", str(brief),
+                    "--out-dir", str(root / "out"), "--dry-run",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(plan["role"], "investigator")
+            self.assertTrue(plan["dry_run"])
+            self.assertEqual(plan["engine"], "codex")
+            self.assertEqual(plan["model"], "custom-rev-model")
+            self.assertEqual(plan["wsl_distro"], "Debian")
+
+    def test_fallback_model_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "fb.profile.json"
+            prof.write_text(json.dumps({
+                "name": "fb-repo",
+                "investigator": {
+                    "engine": "claude",
+                    "default_model": "B",
+                    "models": {"claude": "B"},
+                    "fallback": {"engine": "claude", "default_model": "FB"},
+                },
+            }), encoding="utf-8")
+            brief = root / "q.md"
+            brief.write_text("Trace module initialization.\n", encoding="utf-8")
+            rc, plan = self._capture_main([
+                "investigator", "--profile", str(prof),
+                "--workdir", str(root), "--prompt", str(brief),
+                "--out-dir", str(root / "out"), "--use-fallback", "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(plan["engine"], "claude")
+            self.assertEqual(plan["model"], "FB")
+
+    def test_classify_effort_investigator(self) -> None:
+        d_low = orchestrator.classify_effort(
+            "Quick lookup: check where DEFAULT_TIMEOUT is defined.",
+            role="investigator",
+        )
+        self.assertEqual(d_low.effort, "low")
+
+        d_med = orchestrator.classify_effort(
+            "Multi-file triage across API routes, cache layer, and worker queue logs.",
+            role="investigator",
+        )
+        self.assertEqual(d_med.effort, "medium")
+
+        d_high = orchestrator.classify_effort(
+            "Deep root-cause investigation of intermittent deadlock and binary corruption across entire pipeline.",
+            role="investigator",
+        )
+        self.assertEqual(d_high.effort, "high")
+
+        d_esc = orchestrator.classify_effort(
+            "Quick lookup: check where DEFAULT_TIMEOUT is defined.",
+            role="investigator",
+            escalated_from="low",
+        )
+        self.assertEqual(d_esc.effort, "medium")
+
+    def test_workspace_mutation_guard_fails_with_rc_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            brief = repo / "inv.md"
+            brief.write_text("Investigate app.py.\n", encoding="utf-8")
+            out_dir = pathlib.Path(td) / "out"
+
+            def _mutating_run(cmd, **kwargs):
+                if isinstance(cmd, list) and "-o" in cmd:
+                    out_path = pathlib.Path(cmd[cmd.index("-o") + 1])
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text("report\n", encoding="utf-8")
+                (repo / "rogue_mutation.txt").write_text("should be caught\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n120\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_mutating_run):
+                rc, res = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(repo), "--prompt", str(brief),
+                    "--out-dir", str(out_dir), "--no-lock",
+                ])
+            self.assertEqual(rc, 2)
+            self.assertTrue(res["is_error"])
+            self.assertEqual(res["error_kind"], "investigator_workspace_mutation")
+            self.assertIn("rogue_mutation.txt", res.get("mutated_files", []))
+
+    def test_ledger_isolation_and_eval_report_tracking(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            orchestrator.append_ledger(lp, {
+                "run_id": "bld_1",
+                "record_type": "run",
+                "role": "builder",
+                "cycle_id": "cyc_1",
+                "engine": "claude",
+                "model": "claude-sonnet-4-6",
+                "effort": "low",
+                "complexity": "low",
+                "tokens": 10000,
+                "duration_sec": 30.0,
+                "status": "completed",
+                "rc": 0,
+            })
+            orchestrator.append_ledger(lp, {
+                "run_id": "inv_1",
+                "record_type": "investigator_run",
+                "role": "investigator",
+                "non_blocking": True,
+                "cycle_id": "cyc_1",
+                "engine": "codex",
+                "model": "gpt-6.3-astra",
+                "effort": "high",
+                "escalated_from": "low",
+                "using_fallback": True,
+                "complexity": "high",
+                "tokens": 4500,
+                "duration_sec": 12.0,
+                "status": "completed",
+                "rc": 0,
+            })
+            orchestrator.append_ledger(lp, {
+                "run_id": "rev_1",
+                "record_type": "run",
+                "role": "reviewer-binary",
+                "cycle_id": "cyc_1",
+                "engine": "codex",
+                "model": "gpt-6.3-astra",
+                "effort": "medium",
+                "tokens": 9000,
+                "duration_sec": 20.0,
+                "status": "completed",
+                "rc": 0,
+            })
+            eval_report.append_cycle_outcome(
+                lp,
+                eval_report.build_cycle_outcome_record(
+                    cycle_id="cyc_1",
+                    acceptance="accepted",
+                    pass1_verdict="not_applicable",
+                    pass2_verdict="pass",
+                ),
+            )
+
+            budget = orchestrator.inspect_reviewer_ledger_budget(lp, role_key="reviewer-binary", cycle_id="cyc_1")
+            self.assertEqual(budget["role_passes"], 1)
+            self.assertEqual(budget["reviewer_tokens"], 9000)
+
+            summary = eval_report.summarize_ledger_fast(lp)
+            self.assertIn("investigator", summary.get("by_role", {}))
+            self.assertEqual(summary["by_role"]["investigator"]["runs"], 1)
+            self.assertEqual(summary["by_role"]["builder"]["runs"], 1)
+
+            loaded = eval_report.load_ledger_records([lp])
+            agg = eval_report.aggregate_cycles(loaded)
+            cyc = next(c for c in agg["cycles"] if c["cycle_id"] == "cyc_1")
+            self.assertTrue(cyc["first_pass_succeeded"])
+            self.assertEqual(cyc["escalations"], 0)
+            self.assertEqual(cyc["fallback_uses"], 0)
+            self.assertEqual(cyc["complexity"], "low")
+            self.assertEqual(cyc["runs"]["investigator"], 1)
+            self.assertEqual(
+                cyc["runs"]["builder"]
+                + cyc["runs"]["pass1_visual"]
+                + cyc["runs"]["pass2_binary"]
+                + cyc["runs"]["investigator"],
+                cyc["runs"]["total"],
+            )
+            self.assertEqual(cyc["tokens"]["investigator"], 4500)
+            self.assertEqual(
+                cyc["tokens"]["builder"]
+                + cyc["tokens"]["reviewer"]
+                + cyc["tokens"]["investigator"],
+                cyc["tokens"]["total"],
+            )
+            self.assertAlmostEqual(
+                cyc["duration_sec"]["builder"]
+                + cyc["duration_sec"]["reviewer"]
+                + cyc["duration_sec"]["investigator"],
+                cyc["duration_sec"]["total"],
+                places=2,
+            )
+
+            report = eval_report.build_evaluation_report([lp])
+            md = eval_report.render_markdown_report(report)
+            self.assertIn("investigator", md.lower())
+
+    def test_invalid_out_dir_equal_or_parent_of_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            parent = pathlib.Path(td)
+            workdir = parent / "repo"
+            workdir.mkdir()
+            brief = workdir / "inv.md"
+            brief.write_text("Investigate repo.\n", encoding="utf-8")
+
+            for bad_out in (workdir, parent):
+                rc, res = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(workdir), "--prompt", str(brief),
+                    "--out-dir", str(bad_out), "--no-lock",
+                ])
+                self.assertEqual(rc, 2)
+                self.assertEqual(res.get("error_kind"), "invalid_out_dir")
+
+    def test_workflow_state_blocker_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            brief = repo / "inv.md"
+            brief.write_text("Inspect app.py.\n", encoding="utf-8")
+            out_dir = pathlib.Path(td) / "out"
+            state_file = pathlib.Path(td) / "workflow_state.json"
+
+            # 1) Existing blocker MUST be preserved on successful investigator run
+            state_file.write_text(json.dumps({
+                "blocked": {"error_kind": "quota_exceeded", "status": "blocked_quota"},
+                "last_run": {"role": "builder", "run_id": "bld_prev", "status": "blocked_quota"},
+                "stages": {"builder": {"run_id": "bld_prev", "status": "blocked_quota"}},
+            }), encoding="utf-8")
+
+            def _ok_run(cmd, **kwargs):
+                if isinstance(cmd, list):
+                    flag = "-o" if "-o" in cmd else ("--output-last-message" if "--output-last-message" in cmd else None)
+                    if flag:
+                        out_path = pathlib.Path(cmd[cmd.index(flag) + 1])
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text("ok report\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n100\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_ok_run):
+                rc1, _ = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(repo), "--prompt", str(brief),
+                    "--out-dir", str(out_dir), "--state-file", str(state_file), "--no-lock",
+                ])
+            self.assertEqual(rc1, 0)
+            after1 = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertTrue(bool(after1.get("blocked")))
+            self.assertEqual(after1["blocked"]["error_kind"], "quota_exceeded")
+            st1 = orchestrator.inspect_workflow_state(state_file)
+            self.assertEqual(st1["recommended_next_action"], "resolve_blocker:quota_exceeded")
+
+            # 2) Clean state MUST NOT be marked blocked on failing/mutating investigator run
+            state_file.write_text(json.dumps({
+                "blocked": None,
+                "last_run": {"role": "builder", "run_id": "bld_ok", "status": "completed"},
+                "stages": {"builder": {"run_id": "bld_ok", "status": "completed"}},
+            }), encoding="utf-8")
+
+            def _mut_run(cmd, **kwargs):
+                if isinstance(cmd, list):
+                    flag = "-o" if "-o" in cmd else ("--output-last-message" if "--output-last-message" in cmd else None)
+                    if flag:
+                        out_path = pathlib.Path(cmd[cmd.index(flag) + 1])
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text("mut report\n", encoding="utf-8")
+                (repo / "app.py").write_text("print('mutated')\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n100\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_mut_run):
+                rc2, res2 = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(repo), "--prompt", str(brief),
+                    "--out-dir", str(out_dir), "--state-file", str(state_file), "--no-lock",
+                ])
+            self.assertEqual(rc2, 2)
+            self.assertEqual(res2.get("error_kind"), "investigator_workspace_mutation")
+            after2 = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertFalse(bool(after2.get("blocked")))
+            st2 = orchestrator.inspect_workflow_state(state_file)
+            self.assertEqual(st2["recommended_next_action"], "run_reviewer")
+
+    def test_prompt_collision_guard_and_full_md_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            workdir = root / "repo"
+            workdir.mkdir()
+            out_dir = root / "out"
+            out_dir.mkdir()
+
+            colliding_prompt = out_dir / "investigator_full.md"
+            original_text = "KEEP THIS PROMPT UNTOUCHED\n"
+            colliding_prompt.write_text(original_text, encoding="utf-8")
+
+            rc_col, res_col = self._capture_main([
+                "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                "--workdir", str(workdir), "--prompt", str(colliding_prompt),
+                "--out-dir", str(out_dir), "--no-lock",
+            ])
+            self.assertEqual(rc_col, 2)
+            self.assertEqual(res_col.get("error_kind"), "prompt_output_collision")
+            self.assertEqual(colliding_prompt.read_text(encoding="utf-8"), original_text)
+
+            brief = workdir / "q.md"
+            brief.write_text("Check layout.\n", encoding="utf-8")
+
+            def _ok_run(cmd, **kwargs):
+                if isinstance(cmd, list):
+                    flag = "-o" if "-o" in cmd else ("--output-last-message" if "--output-last-message" in cmd else None)
+                    if flag:
+                        out_path = pathlib.Path(cmd[cmd.index(flag) + 1])
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text("archived findings\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n50\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_ok_run):
+                rc_ok, res_ok = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(workdir), "--prompt", str(brief),
+                    "--out-dir", str(out_dir), "--run-name", "invprobe", "--no-lock",
+                ])
+            self.assertEqual(rc_ok, 0)
+            full_md = out_dir / "invprobe_full.md"
+            self.assertTrue(full_md.exists())
+            run_id = res_ok["run_id"]
+            run_archive_dir = out_dir / "runs" / f"invprobe_{run_id}"
+            self.assertTrue(run_archive_dir.is_dir())
+            self.assertTrue(any(p.name.endswith("_full.md") or p.name == "invprobe_full.md" for p in run_archive_dir.iterdir()))
+
+    def test_relative_out_dir_with_separate_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / "main.py").write_text("pass\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            brief = repo / "q.md"
+            brief.write_text("Check main.py.\n", encoding="utf-8")
+            captured_cmds: list[list[str]] = []
+
+            def _codex_run(cmd, **kwargs):
+                if isinstance(cmd, list):
+                    captured_cmds.append(list(cmd))
+                    flag = "-o" if "-o" in cmd else ("--output-last-message" if "--output-last-message" in cmd else None)
+                    if flag:
+                        out_path = pathlib.Path(cmd[cmd.index(flag) + 1])
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text("ok codex\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n42\n", stderr=b"")
+
+            def _agy_run(cmd, **kwargs):
+                if isinstance(cmd, list):
+                    captured_cmds.append(list(cmd))
+                out_line = json.dumps({"event": "result", "result": {"status": "SUCCESS", "num_turns": 1, "response": "ok agy", "usage": {"total_tokens": 50}}}).encode("utf-8") + b"\n"
+                return subprocess.CompletedProcess(cmd, 0, stdout=out_line, stderr=b"")
+
+            old_cwd = os.getcwd()
+            caller_dir = base / "caller"
+            caller_dir.mkdir()
+            try:
+                os.chdir(caller_dir)
+                with mock.patch.object(orchestrator.subprocess, "run", side_effect=_codex_run):
+                    rc_x, res_x = self._capture_main([
+                        "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                        "--workdir", str(repo), "--prompt", str(brief),
+                        "--out-dir", "rel_out_x", "--no-lock",
+                    ])
+                self.assertEqual(rc_x, 0)
+                self.assertFalse(res_x.get("is_error"))
+                codex_cmd = next(c for c in captured_cmds if "-o" in c or "--output-last-message" in c)
+                c_flag = "-o" if "-o" in codex_cmd else "--output-last-message"
+                self.assertTrue(pathlib.Path(codex_cmd[codex_cmd.index(c_flag) + 1]).is_absolute())
+
+                captured_cmds.clear()
+                with mock.patch.object(orchestrator.subprocess, "run", side_effect=_agy_run):
+                    rc_a, res_a = self._capture_main([
+                        "investigator", "--engine", "agy", "--agy-wsl-distro", "",
+                        "--workdir", str(repo), "--prompt", str(brief),
+                        "--out-dir", "rel_out_a", "--no-lock",
+                    ])
+                self.assertEqual(rc_a, 0)
+                self.assertFalse(res_a.get("is_error"))
+                agy_cmd = next(c for c in captured_cmds if "--settings" in c)
+                self.assertTrue(pathlib.Path(agy_cmd[agy_cmd.index("--settings") + 1]).is_absolute())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_tracked_and_gitignored_env_mutation_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            brief = repo / "inv.md"
+            brief.write_text("Investigate repo.\n", encoding="utf-8")
+            out_dir = pathlib.Path(td) / "out"
+
+            def _mutate_tracked(cmd, **kwargs):
+                if isinstance(cmd, list) and "-o" in cmd:
+                    p = pathlib.Path(cmd[cmd.index("-o") + 1])
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("report\n", encoding="utf-8")
+                (repo / "app.py").write_text("print('tampered')\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n50\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_mutate_tracked):
+                rc_t, res_t = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(repo), "--prompt", str(brief),
+                    "--out-dir", str(out_dir), "--no-lock",
+                ])
+            self.assertEqual(rc_t, 2)
+            self.assertEqual(res_t.get("error_kind"), "investigator_workspace_mutation")
+            self.assertIn("app.py", res_t.get("mutated_files", []))
+
+            # Restore tracked file, then mutate gitignored .env
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+            def _mutate_env(cmd, **kwargs):
+                if isinstance(cmd, list) and "-o" in cmd:
+                    p = pathlib.Path(cmd[cmd.index("-o") + 1])
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("report\n", encoding="utf-8")
+                (repo / ".env").write_text("SECRET=leaked\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"tokens used\n50\n", stderr=b"")
+
+            with mock.patch.object(orchestrator.subprocess, "run", side_effect=_mutate_env):
+                rc_e, res_e = self._capture_main([
+                    "investigator", "--engine", "codex", "--codex-wsl-distro", "",
+                    "--workdir", str(repo), "--prompt", str(brief),
+                    "--out-dir", str(out_dir), "--no-lock",
+                ])
+            self.assertEqual(rc_e, 2)
+            self.assertEqual(res_e.get("error_kind"), "investigator_workspace_mutation")
+            self.assertIn(".env", res_e.get("mutated_files", []))
+
+    def test_classify_cli_role_investigator(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brief = pathlib.Path(td) / "q.md"
+            brief.write_text("Multi-file triage across API routes and worker queue logs.\n", encoding="utf-8")
+            rc, dec = self._capture_main([
+                "classify", "--role", "investigator", "--prompt", str(brief),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertIsInstance(dec, dict)
+            self.assertIn(dec["effort"], {"low", "medium", "high", "xhigh", "max"})
+            self.assertTrue(dec.get("reason"))
+
+    def test_wrapper_and_template_sanity(self) -> None:
+        ps1_text = (REPO_ROOT / "core/invoke_agents.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Invoke-TriadInvestigator", ps1_text)
+        inv_section = ps1_text.split("function Invoke-TriadInvestigator", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("--codex-wsl-distro=", inv_section)
+        self.assertIn("--agy-wsl-distro=", inv_section)
+        for param_name in ("-StateFile", "-RunId", "-TimeoutGrace", "-CodexSkipGitRepoCheck"):
+            self.assertIn(param_name.lstrip("-"), inv_section)
+        tmpl = json.loads((REPO_ROOT / "templates/project-profile.example.json").read_text(encoding="utf-8"))
+        self.assertIn("investigator", tmpl)
+        self.assertIn("engine", tmpl["investigator"])
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET

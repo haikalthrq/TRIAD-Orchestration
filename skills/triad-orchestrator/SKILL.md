@@ -7,7 +7,7 @@ description: "Orchestrate an autonomous or directed Builder CLI and isolated Ind
 
 Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude Code, Codex, OMP, or any host agent) coordinating a separate **Builder CLI** and **Independent Reviewer CLI** (`--engine claude | codex | agy | omp`) on any repository.
 
-> **CLI invocation from any repository:** Install once with `python core/install_global.py` (verify with `triad doctor`), then invoke `triad init`, `triad builder`, `triad reviewer`, `triad diff-guard`, `triad contact-sheet`, `triad ledger`, `triad cycle`, and `triad eval` directly from any repo; otherwise run `python "$TRIAD_HOME/core/orchestrator.py"` (or `python core/orchestrator.py` inside the TRIAD repo itself).
+> **CLI invocation from any repository:** Install once with `python core/install_global.py` (verify with `triad doctor`), then invoke `triad init`, `triad builder`, `triad reviewer`, `triad investigator`, `triad diff-guard`, `triad contact-sheet`, `triad ledger`, `triad cycle`, and `triad eval` directly from any repo; otherwise run `python "$TRIAD_HOME/core/orchestrator.py"` (or `python core/orchestrator.py` inside the TRIAD repo itself).
 
 ## Workflow (Follow Strictly)
 
@@ -18,6 +18,7 @@ Use this skill when acting as the **Orchestrator** (inside Antigravity, Claude C
 1. **Backup & Read-Only Discovery (Factual Context Index — Orchestrator):**
    - Create a local checkpoint/backup if modifying binary or non-Git artifacts.
    - Run **1 fast read-only discovery query** to collect raw paths, symbols, counts, or configs for the **Factual Context Index** (saves Builder exploration turns across any stack without dictating *HOW*).
+   - When discovery, log/binary triage, or multi-file root-cause tracing exceeds **~2 quick lookups**, offload it to the optional read-only **`Investigator`** (`triad investigator --prompt <file> --out-dir <dir> --tier auto [--engine claude|codex|agy|omp]`; preview effort with `triad classify --role investigator`) to keep Orchestrator context lean. Supports native or WSL (`--codex-wsl-distro`, `--agy-wsl-distro`), adaptive effort (`low..max`), profile `"investigator"` config + `--use-fallback`, `--no-shell` (blocks `Bash` on Claude & `command(*)` on AGY), and opt-in `--omp-allow-investigator-bash`. Writes `<out_dir>/<run_name>_full.md` plus a per-run archive under `<out_dir>/runs/<run_name>_<run_id>/`; `--out-dir` must not equal or contain `workdir`. Enforces a post-run workspace mutation guard (including gitignored sensitive files such as `.env`; `rc = 2`, `error_kind = "investigator_workspace_mutation"`) and writes non-blocking ledger entries (`record_type = "investigator_run"`) that do **not** consume Reviewer pass caps or token budgets.
    - Keep the Orchestrator strictly non-mutating on project deliverables: route even deterministic, zero-taste mechanical edits (renaming, deleting duplicates/unused items, moving/reparenting files, single-constant bumps) through **Builder** with **mandatory `effort = low` regardless of model/engine** (auto-enforced under `--tier auto`).
 2. **Write a Lean ~1-Page Builder Brief (Rule 1 — Orchestrator):**
    - Limit each session to `<= 2–3` focused targets (~20–50 turns).

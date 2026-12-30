@@ -254,6 +254,67 @@ def get_reviewer_isolation_info(engine: str, pass_kind: str, *, omp_allow_bash: 
         "warning": warning,
     }
 
+
+def get_investigator_isolation_info(
+    engine: str,
+    *,
+    no_shell: bool = False,
+    omp_allow_bash: bool = False,
+) -> dict[str, Any]:
+    """Return honest isolation guarantee metadata and optional warning for an Investigator configuration."""
+    shell_allowed = (not no_shell) and (engine != "omp" or bool(omp_allow_bash))
+    key = "omp_with_bash" if (engine == "omp" and shell_allowed) else engine
+    base = dict(REVIEWER_ISOLATION_GUARANTEES.get(key, {"level": "unknown", "summary": "Unknown engine isolation."}))
+
+    if engine == "codex":
+        notes = (
+            "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check"
+            + (" (no CLI flag to fully disable read-only shell; --no-shell enforced via prompt guard)." if no_shell else ".")
+        )
+        read_only_enforced = True
+    elif engine == "claude":
+        notes = (
+            "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed"
+            + (" + Bash disallowed (--no-shell)" if no_shell else " (Bash is CLI-gated, not OS-sandboxed)")
+            + " + TRIAD post-run mutation check."
+        )
+        read_only_enforced = True
+    elif engine == "agy":
+        notes = (
+            "--mode plan --sandbox + ephemeral deny settings (write_file/mcp/web"
+            + ("/command" if no_shell else "")
+            + ") + TRIAD post-run mutation check."
+        )
+        read_only_enforced = True
+    elif engine == "omp":
+        if shell_allowed:
+            notes = base["summary"]
+            read_only_enforced = False
+        else:
+            notes = base["summary"]
+            read_only_enforced = True
+    else:
+        notes = base["summary"]
+        read_only_enforced = False
+
+    warning = (
+        "OMP Investigator has --omp-allow-investigator-bash enabled, but OMP has NO OS-level read-only "
+        "filesystem sandbox. Prefer default read/grep/glob tools or mount the investigated workspace read-only."
+        if key == "omp_with_bash"
+        else None
+    )
+    return {
+        "engine": engine,
+        "role": "investigator",
+        "level": base["level"],
+        "read_only_enforced": read_only_enforced,
+        "shell_allowed": shell_allowed,
+        "os_readonly_sandbox": engine in ("codex", "agy"),
+        "mutation_guard": True,
+        "notes": notes,
+        "warning": warning,
+    }
+
 # Subscription-quota-safe default range for Codex Reviewer: `medium` handles routine/delta &
 # follow-up verification cleanly (~30k-65k tok), while `high` is reserved for full milestone /
 # P0 audits or explicit escalation. `xhigh` remains opt-in via `--effort xhigh` or profile override.
@@ -265,6 +326,7 @@ DEFAULT_REVIEWER_MAX_PASSES = 2
 DEFAULT_REVIEWER_MAX_LEDGER_TOKENS = 250_000
 DEFAULT_BUILDER_TIMEOUT_SEC = 1800
 DEFAULT_REVIEWER_TIMEOUT_SEC = 900
+DEFAULT_INVESTIGATOR_TIMEOUT_SEC = 600
 DEFAULT_TIMEOUT_GRACE_SEC = 10
 
 _REAL_SUBPROCESS_RUN = subprocess.run
@@ -308,7 +370,12 @@ def resolve_effort_range(
     """Resolve optional [min_effort, max_effort] range for a role/engine."""
     prof = profile or {}
     is_reviewer = role.startswith("reviewer")
-    section = prof.get("reviewer" if is_reviewer else "builder", {})
+    is_investigator = role == "investigator"
+    if is_investigator:
+        raw_inv = prof.get("investigator", {})
+        section = raw_inv if isinstance(raw_inv, dict) else {}
+    else:
+        section = prof.get("reviewer" if is_reviewer else "builder", {})
 
     raw: Any = None
     if engine and isinstance(section.get("effort_ranges"), dict) and engine in section["effort_ranges"]:
@@ -317,6 +384,8 @@ def resolve_effort_range(
         raw = section["effort_range"]
     elif is_reviewer and engine in DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES:
         return DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES[engine]
+    elif is_investigator:
+        return ("low", "high")
 
     if raw is None:
         return None
@@ -462,6 +531,115 @@ def merge_reviewer_pass(
         "fallback_preview": fallback_preview,
     }
     return merged, meta
+
+
+def resolve_investigator_config(
+    profile: dict[str, Any],
+    *,
+    use_fallback: bool = False,
+) -> dict[str, Any]:
+    """Resolve read-only investigator configuration with full backward compatibility
+    for legacy profiles that omit the optional `"investigator"` section.
+    """
+    prof = profile if isinstance(profile, dict) else {}
+    raw_inv = prof.get("investigator")
+    inv_dict = dict(raw_inv) if isinstance(raw_inv, dict) else {}
+    rev_dict = prof.get("reviewer") if isinstance(prof.get("reviewer"), dict) else {}
+    default_engine = str(rev_dict.get("engine") or "codex").strip().lower() or "codex"
+
+    if not inv_dict and rev_dict:
+        inherited_keys = (
+            "engine",
+            "default_model",
+            "models",
+            "codex_wsl_distro",
+            "agy_wsl_distro",
+            "codex_skip_git_repo_check",
+        )
+        for ik in inherited_keys:
+            if ik in rev_dict:
+                val = rev_dict[ik]
+                inv_dict[ik] = dict(val) if isinstance(val, dict) else val
+
+    fallback_cfg = inv_dict.get("fallback")
+    if fallback_cfg is not None and not isinstance(fallback_cfg, dict):
+        raise ValueError("Invalid investigator.fallback: expected a JSON object")
+    has_fallback = isinstance(fallback_cfg, dict) and bool(fallback_cfg)
+
+    merged = {k: v for k, v in inv_dict.items() if k != "fallback"}
+    if use_fallback:
+        if not has_fallback:
+            raise ValueError("No investigator fallback configured")
+        prev_engine = str(merged.get("engine") or default_engine).strip().lower() or "codex"
+        merged = _apply_role_override(merged, fallback_cfg, default_engine=default_engine)
+        fb_engine = str(merged.get("engine") or default_engine).strip().lower() or "codex"
+        fb_model_raw = (
+            fallback_cfg.get("default_model")
+            if "default_model" in fallback_cfg
+            else fallback_cfg.get("model")
+        )
+        fb_model = (
+            str(fb_model_raw).strip()
+            if fb_model_raw is not None and str(fb_model_raw).strip()
+            else None
+        )
+        fb_models = fallback_cfg.get("models")
+        fb_has_explicit_engine_model = isinstance(fb_models, dict) and bool(fb_models.get(fb_engine))
+        if fb_model and not fb_has_explicit_engine_model:
+            models_map = dict(merged["models"]) if isinstance(merged.get("models"), dict) else {}
+            models_map[fb_engine] = fb_model
+            merged["models"] = models_map
+        switching_engine = fb_engine != prev_engine
+        overriding_model = bool(fb_model) or fb_has_explicit_engine_model
+        if "effort_models" not in fallback_cfg:
+            em = merged.get("effort_models")
+            if isinstance(em, dict):
+                if fb_engine in em:
+                    em_copy = dict(em)
+                    em_copy.pop(fb_engine, None)
+                    if em_copy:
+                        merged["effort_models"] = em_copy
+                    else:
+                        merged.pop("effort_models", None)
+                elif switching_engine or overriding_model:
+                    merged.pop("effort_models", None)
+        if "models_by_tier" not in fallback_cfg and (switching_engine or overriding_model):
+            mbt = merged.get("models_by_tier")
+            if isinstance(mbt, dict):
+                if fb_engine in mbt:
+                    mbt_copy = dict(mbt)
+                    mbt_copy.pop(fb_engine, None)
+                    if mbt_copy:
+                        merged["models_by_tier"] = mbt_copy
+                    else:
+                        merged.pop("models_by_tier", None)
+                elif not any(k in SUPPORTED_ENGINES for k in mbt):
+                    merged.pop("models_by_tier", None)
+
+    allowed_keys = (
+        "engine",
+        "default_model",
+        "models",
+        "effort_models",
+        "models_by_tier",
+        "effort_range",
+        "effort_ranges",
+        "timeout_sec",
+        "ephemeral",
+        "codex_wsl_distro",
+        "agy_wsl_distro",
+        "no_shell",
+        "omp_allow_bash",
+        "setting_sources",
+        "codex_skip_git_repo_check",
+    )
+    cfg: dict[str, Any] = {k: merged[k] for k in allowed_keys if k in merged}
+    cfg["engine"] = str(merged.get("engine") or default_engine).strip().lower() or "codex"
+    cfg["timeout_sec"] = merged.get("timeout_sec", DEFAULT_INVESTIGATOR_TIMEOUT_SEC)
+    cfg["ephemeral"] = bool(merged.get("ephemeral", True))
+    cfg["no_shell"] = bool(merged.get("no_shell", False))
+    cfg["omp_allow_bash"] = bool(merged.get("omp_allow_bash", False))
+    return cfg
 
 
 def _parse_tier_routing_entry(key: str, val: Any) -> tuple[str, str | None] | None:
@@ -623,10 +801,10 @@ def format_image_read_appendix(
     return "\n".join(lines)
 
 
-def build_agy_readonly_settings(pass_kind: str) -> dict[str, Any]:
+def build_agy_readonly_settings(pass_kind: str, *, no_shell: bool = False) -> dict[str, Any]:
     """Build ephemeral Antigravity CLI permission overrides denying mutations, MCPs, and web access."""
     deny = ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-    if pass_kind == "visual":
+    if pass_kind == "visual" or no_shell:
         deny.append("command(*)")
     return {"permissions": {"deny": deny}}
 
@@ -1262,6 +1440,38 @@ def classify_effort(
         else:
             effort = "low"
             reason = "delta-scoped audit using repo verifier"
+    elif role == "investigator":
+        deep_re_pattern = (
+            r"\b(?:disassembl(?:e|y|er)|binary\s+(?:re|reverse|analysis)|"
+            r"reverse[- ]engineer(?:ing)?|decompil(?:e|er|ation)|"
+            r"ghidra|ida\s*pro|radare2?|objdump|"
+            r"cross[- ]system\s+(?:race|root[- ]cause|deadlock)|"
+            r"kernel\s+(?:panic|crash|dump))\b"
+        )
+        inv_high_pattern = (
+            r"\b(?:root[- ]cause|race\s+condition|deadlock|"
+            r"memory\s+(?:leak|corruption)|security\s+(?:audit|vuln|exploit)|"
+            r"cross[- ]system|architectural\s+trace|call\s+graph)\b"
+        )
+        inv_med_pattern = (
+            r"\b(?:multi[- ]file|log\s+(?:triage|analysis|scan|inspect)|"
+            r"stack\s*trace|archive|tarball|zip\s+inspect|"
+            r"cross[- ]module|triage|investigat(?:e|ion)|correlat(?:e|ion)|"
+            r"timeline|diff\s+analysis|regression\s+hunt|bisect|"
+            r"dependenc(?:y|ies)|dataflow)\b"
+        )
+        if re.search(deep_re_pattern, sanitized):
+            effort = "high"
+            reason = "deep disassembly / binary RE / cross-system investigation"
+        elif high_hits or re.search(inv_high_pattern, sanitized):
+            effort = "high"
+            reason = "deep root-cause / race / cross-system investigation"
+        elif med_hits or re.search(inv_med_pattern, sanitized):
+            effort = "medium"
+            reason = "multi-file / log / archive / cross-module triage"
+        else:
+            effort = "low"
+            reason = "simple lookup / grep / single-file check"
     else:
         if high_hits:
             effort = "high"
@@ -1299,6 +1509,15 @@ def classify_effort(
             reason = f"{reason} [enforced low across any model/engine; overrides {effort_range[0]}..{effort_range[1]} floor]"
     else:
         final_effort, range_note = _apply_effort_range(effort, escalated_from, effort_range)
+        if (
+            role == "investigator"
+            and reason == "deep disassembly / binary RE / cross-system investigation"
+            and effort_range is not None
+            and EFFORT_ORDER.index(effort_range[1]) >= EFFORT_ORDER.index("xhigh")
+            and EFFORT_ORDER.index(final_effort) < EFFORT_ORDER.index("xhigh")
+        ):
+            final_effort = "xhigh"
+            range_note = f"promoted to xhigh within {effort_range[0]}..{effort_range[1]}"
         if range_note:
             reason = f"{range_note} ({reason})"
 
@@ -1857,6 +2076,36 @@ def build_claude_reviewer_command(
     )
 
 
+def build_claude_investigator_command(
+    *,
+    model: str,
+    effort: str,
+    no_shell: bool = False,
+    ephemeral: bool = True,
+    setting_sources: str | None = None,
+    claude_exe: str | None = None,
+) -> list[str]:
+    """Build strictly read-only, safe-mode Claude CLI Investigator command."""
+    allowed = ["Read", "Glob", "Grep"] if no_shell else ["Read", "Glob", "Grep", "Bash"]
+    disallowed = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"] + (["Bash"] if no_shell else [])
+    return build_claude_command(
+        model=model,
+        effort=effort,
+        mcp_config=None,
+        allowed_tools=allowed,
+        disallowed_tools=disallowed,
+        strict_mcp=True,
+        no_chrome=True,
+        disable_slash_commands=True,
+        setting_sources=setting_sources,
+        safe_mode=True,
+        permission_mode="plan",
+        permission_prompts="none",
+        no_session_persistence=ephemeral,
+        claude_exe=claude_exe,
+    )
+
+
 def build_codex_command(
     *,
     model: str,
@@ -2271,6 +2520,33 @@ def build_agy_reviewer_command(
     )
 
 
+def build_agy_investigator_command(
+    *,
+    model: str,
+    effort: str,
+    settings_path: str,
+    wsl_distro: str | None = None,
+    wsl_cwd: str | None = None,
+    run_id: str | None = None,
+    agy_exe: str | None = None,
+) -> list[str]:
+    """Build strictly read-only Antigravity CLI Investigator command (`--mode plan --sandbox` + deny settings)."""
+    return build_agy_command(
+        model=model,
+        effort=effort,
+        mode="plan",
+        sandbox=True,
+        disable_slash_commands=True,
+        no_server=True,
+        settings_path=settings_path,
+        skip_permissions=False,
+        wsl_distro=wsl_distro,
+        wsl_cwd=wsl_cwd,
+        run_id=run_id,
+        agy_exe=agy_exe,
+    )
+
+
 def build_omp_command(
     *,
     model: str,
@@ -2350,6 +2626,35 @@ def build_omp_reviewer_command(
         tools = OMP_REVIEWER_VISUAL_TOOLS
     else:
         tools = OMP_REVIEWER_BINARY_BASH_TOOLS if allow_bash else OMP_REVIEWER_BINARY_TOOLS
+    return build_omp_command(
+        model=model,
+        effort=effort,
+        tools=tools,
+        strict_tools=True,
+        only_mcp=None,
+        ephemeral=ephemeral,
+        no_extensions=True,
+        no_skills=True,
+        no_rules=True,
+        no_context_files=True,
+        no_lsp=True,
+        no_title=True,
+        no_judge=True,
+        no_spotlight=True,
+        omp_exe=omp_exe,
+    )
+
+
+def build_omp_investigator_command(
+    *,
+    model: str,
+    effort: str,
+    ephemeral: bool = True,
+    allow_bash: bool = False,
+    omp_exe: str | None = None,
+) -> list[str]:
+    """Build strictly read-only Oh-My-Pi (`omp`) CLI Investigator command."""
+    tools = OMP_REVIEWER_BINARY_BASH_TOOLS if allow_bash else OMP_REVIEWER_BINARY_TOOLS
     return build_omp_command(
         model=model,
         effort=effort,
@@ -2577,12 +2882,22 @@ def _run_cli_subprocess(
         return 124, _coerce_bytes(exc.output), True
 
 
-def record_workflow_state(state_path: pathlib.Path, summary: dict[str, Any]) -> dict[str, Any]:
+def record_workflow_state(
+    state_path: pathlib.Path,
+    summary: dict[str, Any],
+    *,
+    non_blocking: bool = False,
+) -> dict[str, Any]:
     with _STATE_LOCK:
-        return _record_workflow_state_unlocked(state_path, summary)
+        return _record_workflow_state_unlocked(state_path, summary, non_blocking=non_blocking)
 
 
-def _record_workflow_state_unlocked(state_path: pathlib.Path, summary: dict[str, Any]) -> dict[str, Any]:
+def _record_workflow_state_unlocked(
+    state_path: pathlib.Path,
+    summary: dict[str, Any],
+    *,
+    non_blocking: bool = False,
+) -> dict[str, Any]:
     """Atomically persist minimal per-stage workflow checkpoint state for crash/session recovery."""
     state_path = pathlib.Path(state_path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2643,32 +2958,49 @@ def _record_workflow_state_unlocked(state_path: pathlib.Path, summary: dict[str,
     )
     history = history[-50:]
 
-    blocked = (
-        None
-        if status == "completed"
-        else {
-            "role": role,
-            "run_id": summary.get("run_id"),
-            "status": status,
-            "error_kind": summary.get("error_kind"),
-            "retry_hint": summary.get("retry_hint"),
-            "rc": summary.get("rc"),
-            "recorded_at_utc": now_utc,
-        }
+    is_non_blocking = bool(
+        non_blocking
+        or summary.get("non_blocking") is True
+        or role == "investigator"
+        or str(summary.get("record_type") or "").strip().lower() == "investigator_run"
     )
-
     cycle_id_val = str(summary.get("cycle_id") or state.get("cycle_id") or "").strip() or None
-    new_state = {
-        "schema_version": 1,
-        "updated_at_utc": now_utc,
-        **({"cycle_id": cycle_id_val} if cycle_id_val else {}),
-        "workdir": art.get("workdir") or state.get("workdir"),
-        "git_root": art.get("git_root") or state.get("git_root"),
-        "last_run": stage_entry,
-        "blocked": blocked,
-        "stages": stages,
-        "history": history,
-    }
+    if is_non_blocking:
+        new_state = dict(state)
+        new_state["schema_version"] = state.get("schema_version", 1)
+        new_state["updated_at_utc"] = now_utc
+        if cycle_id_val:
+            new_state["cycle_id"] = cycle_id_val
+        new_state["workdir"] = state.get("workdir") or art.get("workdir")
+        new_state["git_root"] = state.get("git_root") or art.get("git_root")
+        new_state["stages"] = stages
+        new_state["history"] = history
+    else:
+        blocked = (
+            None
+            if status == "completed"
+            else {
+                "role": role,
+                "run_id": summary.get("run_id"),
+                "status": status,
+                "error_kind": summary.get("error_kind"),
+                "retry_hint": summary.get("retry_hint"),
+                "rc": summary.get("rc"),
+                "recorded_at_utc": now_utc,
+            }
+        )
+
+        new_state = {
+            "schema_version": 1,
+            "updated_at_utc": now_utc,
+            **({"cycle_id": cycle_id_val} if cycle_id_val else {}),
+            "workdir": art.get("workdir") or state.get("workdir"),
+            "git_root": art.get("git_root") or state.get("git_root"),
+            "last_run": stage_entry,
+            "blocked": blocked,
+            "stages": stages,
+            "history": history,
+        }
 
     tmp_path = state_path.with_name(f".{state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp_path.write_text(json.dumps(new_state, indent=2) + "\n", encoding="utf-8")
@@ -4211,6 +4543,523 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     return effective_rc
 
 
+def _cmd_investigator(args: argparse.Namespace) -> int:
+    workdir_path = pathlib.Path(args.workdir).resolve()
+    out_dir = pathlib.Path(args.out_dir).resolve()
+    if out_dir == workdir_path or workdir_path.is_relative_to(out_dir):
+        print(
+            json.dumps(
+                {
+                    "role": "investigator",
+                    "status": "invalid_out_dir",
+                    "rc": 2,
+                    "is_error": True,
+                    "error_kind": "invalid_out_dir",
+                    "message": "--out-dir must not be the workdir or a parent of workdir",
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    prof, prof_source, _ = resolve_profile(args.profile, str(workdir_path))
+    use_fallback = bool(getattr(args, "use_fallback", False))
+    raw_inv = prof.get("investigator")
+    fallback_configured = isinstance(raw_inv, dict) and isinstance(raw_inv.get("fallback"), dict) and bool(raw_inv.get("fallback"))
+    icfg = resolve_investigator_config(prof, use_fallback=use_fallback)
+    effective_prof = {**prof, "investigator": icfg}
+    prompt_path = pathlib.Path(args.prompt)
+    prompt_resolved = prompt_path.resolve()
+
+    run_id = str(getattr(args, "run_id", "") or "").strip() or generate_run_id()
+    run_artifacts_dir = out_dir / "runs" / f"{args.run_name}_{run_id}"
+    out_md = out_dir / f"{args.run_name}_full.md"
+    raw_log = out_dir / f"{args.run_name}.raw.log"
+    meta_path = out_dir / f"{args.run_name}.meta.json"
+    run_full_md = run_artifacts_dir / f"{args.run_name}_full.md"
+    run_meta = run_artifacts_dir / "run_meta.json"
+    agy_settings_file = run_artifacts_dir / f"{args.run_name}.agy_readonly.settings.json"
+
+    collision_targets = {
+        out_md.resolve(),
+        raw_log.resolve(),
+        meta_path.resolve(),
+        run_full_md.resolve(),
+        run_meta.resolve(),
+        agy_settings_file.resolve(),
+    }
+    if prompt_resolved in collision_targets:
+        print(
+            json.dumps(
+                {
+                    "role": "investigator",
+                    "status": "prompt_output_collision",
+                    "rc": 2,
+                    "is_error": True,
+                    "error_kind": "prompt_output_collision",
+                    "message": f"--prompt path ({prompt_resolved}) collides with an investigator output path",
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+
+    engine = str(args.engine or icfg.get("engine") or "codex").strip().lower()
+    if engine not in SUPPORTED_ENGINES:
+        raise ValueError(f"Unsupported investigator engine: {engine} (expected one of {SUPPORTED_ENGINES})")
+    ephemeral = (not bool(getattr(args, "no_ephemeral", False))) and bool(icfg.get("ephemeral", True))
+    no_shell = bool(getattr(args, "no_shell", False)) or bool(icfg.get("no_shell", False))
+    omp_allow_bash = (not no_shell) and bool(
+        getattr(args, "omp_allow_investigator_bash", False) or icfg.get("omp_allow_bash", False)
+    )
+    isolation_info = get_investigator_isolation_info(
+        engine,
+        no_shell=no_shell,
+        omp_allow_bash=omp_allow_bash,
+    )
+
+    role_key = "investigator"
+    active_range = resolve_effort_range(role=role_key, profile=effective_prof, engine=engine)
+    if args.effort:
+        effort = args.effort
+        reason = "explicit --effort override"
+        effort_dec = EffortDecision(
+            effort=effort,
+            reason=reason,
+            mixed_warning=False,
+            signals={},
+        )
+    elif args.tier == "auto":
+        effort_dec = classify_effort(
+            prompt_text,
+            role=role_key,
+            escalated_from=args.escalated_from,
+            profile=effective_prof,
+            engine=engine,
+        )
+        effort, reason = effort_dec.effort, effort_dec.reason
+    else:
+        tier_map = {"micro": "low", "standard": "medium", "heavy": "high"}
+        effort = tier_map[args.tier]
+        reason = f"fixed --tier {args.tier}"
+        effort_dec = EffortDecision(
+            effort=effort,
+            reason=reason,
+            mixed_warning=False,
+            signals={},
+        )
+    routing_tier = effort
+    model, effort, effort_remapped = resolve_tier_routing(
+        args.model,
+        args.effort or None,
+        icfg,
+        engine,
+        default_engine=str(icfg.get("engine") or "codex"),
+        effort=routing_tier,
+        tier=args.tier,
+    )
+    if effort_remapped:
+        reason = f"{reason} [tier '{routing_tier}' remapped effort -> '{effort}' via models_by_tier]"
+
+    ws_lock = WorkspaceLock(str(workdir_path), role=role_key, engine=engine, run_id=run_id)
+    use_lock = not bool(getattr(args, "no_lock", False))
+    timeout_raw = getattr(args, "timeout", None)
+    timeout_sec = (
+        float(icfg.get("timeout_sec", DEFAULT_INVESTIGATOR_TIMEOUT_SEC))
+        if timeout_raw is None
+        else float(timeout_raw)
+    )
+    timeout_grace = float(getattr(args, "timeout_grace", DEFAULT_TIMEOUT_GRACE_SEC))
+    state_file = pathlib.Path(args.state_file) if getattr(args, "state_file", None) else None
+    ledger_path = pathlib.Path(args.ledger) if args.ledger else None
+
+    codex_wsl: str | None = None
+    agy_wsl: str | None = None
+    readonly_settings: dict[str, Any] | None = None
+    if engine == "codex":
+        codex_wsl = _resolve_wsl_distro(
+            getattr(args, "codex_wsl_distro", None),
+            icfg,
+            "codex_wsl_distro",
+            "TRIAD_CODEX_WSL_DISTRO",
+        )
+        codex_skip_git = bool(
+            getattr(args, "codex_skip_git_repo_check", False)
+            or icfg.get("codex_skip_git_repo_check", False)
+        )
+        cmd = build_codex_command(
+            model=model,
+            effort=effort,
+            workdir=str(workdir_path),
+            out_md=str(out_md),
+            pass_kind="binary",
+            images=[],
+            max_images=0,
+            ephemeral=ephemeral,
+            wsl_distro=str(codex_wsl) if codex_wsl else None,
+            wsl_cwd=str(workdir_path) if codex_wsl else None,
+            skip_git_repo_check=codex_skip_git,
+            run_id=run_id if codex_wsl else None,
+        )
+    elif engine == "claude":
+        cmd = build_claude_investigator_command(
+            model=model,
+            effort=effort,
+            no_shell=no_shell,
+            ephemeral=ephemeral,
+            setting_sources=icfg.get("setting_sources"),
+        )
+    elif engine == "agy":
+        readonly_settings = build_agy_readonly_settings("binary", no_shell=no_shell)
+        agy_wsl = _resolve_wsl_distro(
+            getattr(args, "agy_wsl_distro", None),
+            icfg,
+            "agy_wsl_distro",
+            "TRIAD_AGY_WSL_DISTRO",
+        )
+        cmd = build_agy_investigator_command(
+            model=model,
+            effort=effort,
+            settings_path=str(agy_settings_file),
+            wsl_distro=str(agy_wsl) if agy_wsl else None,
+            wsl_cwd=str(workdir_path) if agy_wsl else None,
+            run_id=run_id if agy_wsl else None,
+        )
+    else:  # omp
+        cmd = build_omp_investigator_command(
+            model=model,
+            effort=effort,
+            ephemeral=ephemeral,
+            allow_bash=omp_allow_bash,
+        )
+
+    active_wsl_distro = codex_wsl if engine == "codex" else (agy_wsl if engine == "agy" else None)
+
+    telemetry_fields = _extract_cycle_telemetry_fields(
+        args,
+        effective_prof,
+        default_complexity=routing_tier,
+        state_file=state_file,
+    )
+    telemetry_fields["record_type"] = "investigator_run"
+    telemetry_fields["non_blocking"] = True
+
+    effort_decision_payload = {
+        **dataclasses.asdict(effort_dec),
+        "effort": effort,
+        "reason": reason,
+        "range": list(active_range) if active_range else None,
+        **({"routing_tier": routing_tier} if effort_remapped else {}),
+    }
+
+    if isolation_info.get("warning"):
+        print(f"WARNING: {isolation_info['warning']}", file=sys.stderr)
+
+    if args.dry_run:
+        plan = {
+            "role": role_key,
+            "dry_run": True,
+            "engine": engine,
+            "model": model,
+            "effort": effort,
+            "command": cmd,
+            "isolation_info": isolation_info,
+            "wsl_distro": active_wsl_distro,
+            "out_md": str(out_md),
+            "full_md": str(out_md),
+            "run_full_md": str(run_full_md),
+            "run_artifacts_dir": str(run_artifacts_dir),
+            "raw_log": str(raw_log),
+            "meta_path": str(meta_path),
+            "meta_json": str(run_meta),
+            "effort_decision": effort_decision_payload,
+            "run_id": run_id,
+            "run_name": args.run_name,
+            "timeout_sec": timeout_sec,
+            "ephemeral": ephemeral,
+            "no_shell": no_shell,
+            "profile_source": prof_source,
+            "using_fallback": use_fallback,
+            "fallback_configured": fallback_configured,
+            "lock_enabled": use_lock,
+            "lock_path": str(ws_lock.lock_path),
+            **{k: v for k, v in telemetry_fields.items() if k != "record_type"},
+        }
+        if engine == "agy":
+            plan["readonly_settings"] = readonly_settings
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if use_lock:
+        try:
+            ws_lock.acquire()
+        except WorkspaceLockError as exc:
+            lock_summary = {
+                "role": role_key,
+                "engine": engine,
+                "model": model,
+                "effort": effort,
+                "run_id": run_id,
+                "run_name": args.run_name,
+                "status": "blocked_lock",
+                "rc": 3,
+                "raw_rc": None,
+                "is_error": True,
+                "error_kind": "workspace_locked",
+                "duration_sec": 0.0,
+                "tokens": None,
+                "cost_usd": None,
+                "isolation_info": isolation_info,
+                "mutated_files": [],
+                "lock_path": str(exc.lock_path),
+                "lock_holder": exc.holder,
+                "message": str(exc),
+                **telemetry_fields,
+            }
+            print(str(exc), file=sys.stderr)
+            if ledger_path:
+                append_ledger(ledger_path, lock_summary)
+            if state_file:
+                record_workflow_state(state_file, lock_summary, non_blocking=True)
+            print(json.dumps(lock_summary, indent=2))
+            return 3
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_artifacts_dir.mkdir(parents=True, exist_ok=True)
+        for stale_p in (out_md, raw_log, meta_path, run_full_md, run_meta):
+            try:
+                stale_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        artifact_identity = capture_artifact_identity(str(workdir_path), prof)
+        exclude_mutation_paths = [out_dir, run_artifacts_dir]
+        if ledger_path is not None:
+            exclude_mutation_paths.append(ledger_path)
+        if state_file is not None:
+            exclude_mutation_paths.append(state_file)
+        default_sensitive_globs = [".env", ".env.*", "*.env", "*.key", "*.pem"]
+        forbidden_globs = [
+            str(g).strip()
+            for g in ((prof.get("guards") or {}).get("forbidden_tracked_globs") or [])
+            if str(g).strip()
+        ]
+        ignored_watch_patterns = list(dict.fromkeys([*forbidden_globs, *default_sensitive_globs]))
+        ws_before = _capture_workspace_fingerprint(
+            str(workdir_path),
+            exclude_mutation_paths,
+            include_ignored=True,
+            ignored_watch_patterns=ignored_watch_patterns,
+        )
+
+        shell_note = (
+            "Shell/command execution is DISABLED; use read/search tools only."
+            if no_shell
+            else "Use only strictly read-only inspection commands; do NOT create, modify, or delete any file."
+        )
+        guard = (
+            f"SYSTEM GUARD: Strictly read-only Investigator run ({engine}). "
+            "Do NOT edit files, call MCP tools, touch memory vaults, or mutate workspace state. "
+            f"{shell_note} Return concise, evidence-backed findings directly."
+        )
+        if engine == "agy":
+            assert readonly_settings is not None
+            agy_settings_file.write_text(json.dumps(readonly_settings, indent=2) + "\n", encoding="utf-8")
+            full_prompt = f"{guard}\n\n{prompt_text}"
+            stdin_text = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+        else:
+            stdin_text = f"{guard}\n\n{prompt_text}"
+
+        if active_wsl_distro:
+            stdin_text = stdin_text.replace("\r\n", "\n")
+
+        t0 = time.monotonic()
+        raw_rc, proc_stdout, timed_out = _run_cli_subprocess(
+            cmd,
+            input_bytes=stdin_text.encode("utf-8"),
+            cwd=str(workdir_path),
+            timeout_sec=timeout_sec,
+            grace_sec=timeout_grace,
+            wsl_distro=active_wsl_distro,
+            wsl_run_id=run_id if active_wsl_distro else None,
+        )
+        dur = round(time.monotonic() - t0, 1)
+        ws_after = _capture_workspace_fingerprint(
+            str(workdir_path),
+            exclude_mutation_paths,
+            include_ignored=True,
+            ignored_watch_patterns=ignored_watch_patterns,
+        )
+        mutated_files = _diff_workspace_fingerprints(ws_before, ws_after)
+
+        raw_log.write_bytes(proc_stdout)
+        final_text = ""
+        tokens_val: int | None = None
+        cost_val: float | None = None
+        parsed_err = False
+        extra_summary: dict[str, Any] = {}
+
+        if engine == "codex":
+            parsed = parse_codex_log(proc_stdout, out_md, run_failed=(raw_rc != 0 or timed_out))
+            final_text = str(parsed.get("final_text") or "")
+            tokens_val = parsed.get("tokens")
+            parsed_err = bool(parsed.get("is_error", False))
+            extra_summary = {
+                "stop_hooks": parsed.get("stop_hooks"),
+                "mcp_calls": parsed.get("mcp_calls"),
+                "ephemeral": ephemeral,
+            }
+        elif engine == "claude":
+            parsed = parse_claude_stream(proc_stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            tokens_val = parsed.get("tokens")
+            cost_val = res.get("cost_usd")
+            parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
+            extra_summary = {
+                "turns": res.get("turns"),
+                "tool_calls": parsed.get("tool_calls"),
+                **({"usage": parsed["usage"]} if parsed.get("usage") else {}),
+                "ephemeral": ephemeral,
+            }
+        elif engine == "agy":
+            parsed = parse_agy_stream(proc_stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            tokens_val = parsed.get("tokens")
+            parsed_err = bool(res.get("is_error", False)) or (raw_rc == 0 and not res)
+            extra_summary = {
+                "turns": res.get("turns"),
+                "tool_calls": parsed.get("tool_calls"),
+                "usage": parsed.get("usage"),
+                "agy_status": res.get("status"),
+            }
+        else:  # omp
+            parsed = parse_omp_stream(proc_stdout)
+            res = parsed["result"]
+            final_text = str(res.get("result") or "")
+            tokens_val = parsed.get("tokens")
+            cost_val = res.get("cost_usd")
+            parsed_err = bool(res.get("is_error", False)) or (
+                raw_rc == 0 and not final_text.strip() and int(res.get("turns") or 0) == 0
+            )
+            extra_summary = {
+                "turns": res.get("turns"),
+                "tool_calls": parsed.get("tool_calls"),
+                "usage": parsed.get("usage"),
+                "ephemeral": ephemeral,
+                "stop_reason": res.get("stop_reason"),
+                "error": res.get("error"),
+            }
+
+        summary: dict[str, Any] = {
+            "role": role_key,
+            "engine": engine,
+            "run_id": run_id,
+            "run_name": args.run_name,
+            "model": model,
+            "effort": effort,
+            "raw_rc": raw_rc,
+            "duration_sec": dur,
+            "tokens": tokens_val,
+            "cost_usd": cost_val,
+            "is_error": parsed_err or (raw_rc != 0) or timed_out,
+            "error_kind": None,
+            "timed_out": timed_out,
+            "timeout_sec": timeout_sec,
+            "using_fallback": use_fallback,
+            "fallback_configured": fallback_configured,
+            "isolation_info": isolation_info,
+            "mutated_files": mutated_files,
+            "effort_decision": effort_decision_payload,
+            "wsl_distro": active_wsl_distro,
+            **extra_summary,
+        }
+        if effort_remapped:
+            summary["routing_tier"] = routing_tier
+        if cost_val is not None:
+            summary["api_equivalent_cost_usd"] = cost_val
+        summary.update(telemetry_fields)
+
+        if timed_out:
+            summary["is_error"] = True
+            summary["error_kind"] = "timeout"
+        elif raw_rc != 0 or summary["is_error"] or not final_text.strip():
+            err_info = detect_quota_error(proc_stdout) or detect_content_filter_error(proc_stdout)
+            if err_info:
+                summary.update(err_info)
+                summary["is_error"] = True
+
+        if not timed_out:
+            if not final_text.strip() and not summary["is_error"]:
+                summary["is_error"] = True
+                summary["error_kind"] = "empty_investigator_output"
+            elif not final_text.strip() and not summary.get("error_kind"):
+                summary["error_kind"] = "empty_investigator_output"
+
+        if mutated_files:
+            summary["is_error"] = True
+            summary["error_kind"] = "investigator_workspace_mutation"
+            effective_rc = 2
+            status = "failed"
+        else:
+            is_error = bool(summary["is_error"])
+            effective_rc = 124 if timed_out else ((raw_rc if raw_rc != 0 else 1) if is_error else 0)
+            if is_error:
+                if timed_out:
+                    status = "timed_out"
+                elif summary.get("error_kind") == "quota_exceeded":
+                    status = "blocked_quota"
+                elif summary.get("error_kind") == "content_filter":
+                    status = "blocked_content_filter"
+                else:
+                    status = "failed"
+            else:
+                status = "completed"
+
+        if summary["is_error"]:
+            out_md.unlink(missing_ok=True)
+            run_full_md.unlink(missing_ok=True)
+            out_md_out: str | None = None
+            run_full_md_out: str | None = None
+        else:
+            out_md.write_text(final_text, encoding="utf-8")
+            run_full_md.write_text(final_text, encoding="utf-8")
+            out_md_out = str(out_md)
+            run_full_md_out = str(run_full_md)
+
+        summary.update(
+            {
+                "rc": effective_rc,
+                "status": status,
+                "out_md": out_md_out,
+                "full_md": out_md_out,
+                "run_full_md": run_full_md_out,
+                "run_artifacts_dir": str(run_artifacts_dir),
+                "raw_log": str(raw_log),
+                "meta_path": str(meta_path),
+                "meta_json": str(run_meta),
+                "artifact_identity": artifact_identity,
+            }
+        )
+        meta_json_text = json.dumps(summary, indent=2) + "\n"
+        meta_path.write_text(meta_json_text, encoding="utf-8")
+        run_meta.write_text(meta_json_text, encoding="utf-8")
+    finally:
+        if use_lock:
+            ws_lock.release()
+
+    if ledger_path:
+        append_ledger(ledger_path, summary)
+    if state_file:
+        record_workflow_state(state_file, summary, non_blocking=True)
+    print(json.dumps(summary, indent=2))
+    return effective_rc
+
+
 def _cmd_classify(args: argparse.Namespace) -> int:
     prof, _, _ = resolve_profile(args.profile, args.workdir)
     effective_prof = prof
@@ -4225,6 +5074,14 @@ def _cmd_classify(args: argparse.Namespace) -> int:
         effective_prof = {**prof, "reviewer": rcfg}
         if not engine and rcfg.get("engine"):
             engine = str(rcfg["engine"]).strip().lower()
+    elif args.role == "investigator":
+        icfg = resolve_investigator_config(
+            prof,
+            use_fallback=bool(getattr(args, "use_fallback", False)),
+        )
+        effective_prof = {**prof, "investigator": icfg}
+        if not engine and icfg.get("engine"):
+            engine = str(icfg["engine"]).strip().lower()
     text = pathlib.Path(args.prompt).read_text(encoding="utf-8")
     dec = classify_effort(
         text,
@@ -4540,6 +5397,44 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--dry-run", action="store_true")
     pr.set_defaults(func=_cmd_reviewer)
 
+    pinv = sub.add_parser("investigator", help="Run strictly read-only Investigator CLI (discovery, log triage, RE)")
+    pinv.add_argument("--prompt", required=True)
+    pinv.add_argument("--out-dir", required=True)
+    pinv.add_argument("--workdir", default=".")
+    pinv.add_argument("--profile", default=None, help="Path to profile.json, 'auto' for on-the-fly discovery, or omit to use <workdir>/.triad/profile.json")
+    pinv.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="CLI engine to execute Investigator (claude, codex, agy, omp)")
+    pinv.add_argument("--model", default=None)
+    pinv.add_argument("--tier", choices=["auto", "micro", "standard", "heavy"], default="auto")
+    pinv.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pinv.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
+    pinv.add_argument("--use-fallback", action="store_true", help="Apply the profile's configured investigator.fallback")
+    pinv.add_argument("--timeout", type=float, default=None, help="Wall-clock timeout in seconds (default: profile investigator.timeout_sec or 600; 0 disables)")
+    pinv.add_argument("--timeout-grace", type=float, default=DEFAULT_TIMEOUT_GRACE_SEC, help="Grace window in seconds between terminate() and kill() on timeout")
+    pinv.add_argument("--run-name", default="investigator")
+    pinv.add_argument("--run-id", default="", help="Optional unique run identifier (auto-generated UTC+hex if omitted)")
+    pinv.add_argument("--no-shell", action="store_true", help="Disable shell/command execution where supported by the engine")
+    pinv.add_argument(
+        "--omp-allow-investigator-bash",
+        action="store_true",
+        help="Opt-in to include `bash` in OMP Investigator tools (NOT OS-sandboxed; TRIAD enforces a post-run mutation guard)",
+    )
+    pinv.add_argument("--no-ephemeral", action="store_true", help="Persist CLI session files instead of ephemeral mode")
+    pinv.add_argument("--no-lock", action="store_true", help="Disable runtime workspace lock (enabled by default)")
+    pinv.add_argument("--state-file", default=None, help="Optional persistent workflow state JSON path")
+    pinv.add_argument("--cycle-id", default="", help="Optional shared cycle identifier")
+    pinv.add_argument("--task-id", default="", help="Optional logical task identifier")
+    pinv.add_argument("--project-type", default="", help="Optional project domain tag")
+    pinv.add_argument("--task-type", default="", help="Optional task category tag")
+    pinv.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="")
+    pinv.add_argument("--harness", default="triad", help="Optional workflow harness label (default: triad)")
+    pinv.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag (unknown, subscription, api, mixed)")
+    pinv.add_argument("--codex-wsl-distro", default=None, help="Optional WSL distro for Codex Investigator on Windows")
+    pinv.add_argument("--agy-wsl-distro", default=None, help="Optional WSL distro for Antigravity Investigator on Windows")
+    pinv.add_argument("--codex-skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check to Codex CLI")
+    pinv.add_argument("--ledger", default=None)
+    pinv.add_argument("--dry-run", action="store_true")
+    pinv.set_defaults(func=_cmd_investigator)
+
     ppb = sub.add_parser("parallel-builders", help="Run disjoint Builder shards concurrently")
     ppb.add_argument("--manifest", required=True)
     ppb.add_argument("--out-dir", required=True)
@@ -4562,9 +5457,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pc = sub.add_parser("classify", help="Deterministically classify a brief's adaptive effort tier")
     pc.add_argument("--prompt", required=True)
-    pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary"], default="builder")
+    pc.add_argument("--role", choices=["builder", "reviewer-visual", "reviewer-binary", "investigator"], default="builder")
     pc.add_argument("--engine", choices=list(SUPPORTED_ENGINES), default=None, help="Optional engine to apply engine-specific effort range (e.g. codex -> medium..high)")
-    pc.add_argument("--use-fallback", action="store_true", help="Classify against the configured reviewer fallback for reviewer-visual / reviewer-binary")
+    pc.add_argument("--use-fallback", action="store_true", help="Classify against the configured fallback for reviewer-visual / reviewer-binary / investigator")
     pc.add_argument("--escalated-from", choices=["", "low", "medium", "high", "xhigh"], default="")
     pc.add_argument("--workdir", default=".")
     pc.add_argument("--profile", default=None, help="Path to profile.json, 'auto', or omit to use <workdir>/.triad/profile.json")
