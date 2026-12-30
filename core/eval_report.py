@@ -631,13 +631,12 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
             outcome_source = "explicit_outcome"
         else:
             outcome_source = "inferred_from_runs"
-            if not c_runs:
+            if not blocking_runs:
                 outcome_category = "incomplete"
                 outcome_detail = "incomplete"
                 blocker_kind = None
             else:
-                outcome_runs = blocking_runs if blocking_runs else c_runs
-                last_cat, last_det, last_blk = classify_run_outcome(outcome_runs[-1])
+                last_cat, last_det, last_blk = classify_run_outcome(blocking_runs[-1])
                 if last_cat == "blocked":
                     outcome_category, outcome_detail, blocker_kind = last_cat, last_det, last_blk
                 elif last_cat == "failed":
