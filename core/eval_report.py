@@ -378,6 +378,14 @@ def _merge_quota_buckets(
             bucket["unmeasured_events"] += 1
 
 
+def _is_investigator_run(rec: dict[str, Any]) -> bool:
+    return (
+        str(rec.get("role") or "") == "investigator"
+        or str(rec.get("record_type") or "").strip().lower() == "investigator_run"
+        or rec.get("non_blocking") is True
+    )
+
+
 def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
     """Group linked ledger runs and outcomes by `cycle_id` with full end-to-end totals."""
     runs: list[dict[str, Any]] = loaded["runs"]
@@ -411,9 +419,11 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
         c_outcomes = outcomes_by_cycle.get(cid, [])
         latest_outcome = c_outcomes[-1] if c_outcomes else None
 
-        builder_runs = [r for r in c_runs if str(r.get("role") or "") == "builder"]
-        pass1_runs = [r for r in c_runs if str(r.get("role") or "") == "reviewer-visual"]
-        pass2_runs = [r for r in c_runs if str(r.get("role") or "") == "reviewer-binary"]
+        investigator_runs = [r for r in c_runs if _is_investigator_run(r)]
+        blocking_runs = [r for r in c_runs if not _is_investigator_run(r)]
+        builder_runs = [r for r in blocking_runs if str(r.get("role") or "") == "builder"]
+        pass1_runs = [r for r in blocking_runs if str(r.get("role") or "") == "reviewer-visual"]
+        pass2_runs = [r for r in blocking_runs if str(r.get("role") or "") == "reviewer-binary"]
 
         def _pick_meta(key: str, default: str) -> str:
             if latest_outcome and _clean_tag(latest_outcome.get(key), ""):
@@ -422,7 +432,7 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                 val = _clean_tag(r.get(key), "")
                 if val:
                     return val
-            for r in c_runs:
+            for r in blocking_runs:
                 val = _clean_tag(r.get(key), "")
                 if val:
                     return val
@@ -477,7 +487,7 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
         escalations = 0
         fallback_uses = 0
         prev_builder_rank: int | None = None
-        for r in c_runs:
+        for r in blocking_runs:
             if bool(r.get("using_fallback", False)):
                 fallback_uses += 1
             esc_from = _clean_tag(r.get("escalated_from"), "")
@@ -493,13 +503,15 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                         escalations += 1
                     prev_builder_rank = cur_rank
 
-        # Resource totals across the ENTIRE cycle (Builder + Pass 1 + Pass 2 + retries)
+        # Resource totals across the ENTIRE cycle (Builder + Pass 1 + Pass 2 + Investigator + retries)
         total_duration_sec = 0.0
         builder_duration_sec = 0.0
         reviewer_duration_sec = 0.0
+        investigator_duration_sec = 0.0
         total_tokens = 0
         builder_tokens = 0
         reviewer_tokens = 0
+        investigator_tokens = 0
         tokens_reported_runs = 0
         tokens_by_engine: dict[str, int] = {}
         tokens_by_model: dict[str, int] = {}
@@ -512,11 +524,14 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
 
         for r in c_runs:
             role = str(r.get("role") or "")
+            is_investigator = _is_investigator_run(r)
             dur = _finite_float(r.get("duration_sec")) or 0.0
             if dur < 0.0:
                 dur = 0.0
             total_duration_sec += dur
-            if role == "builder":
+            if is_investigator:
+                investigator_duration_sec += dur
+            elif role == "builder":
                 builder_duration_sec += dur
             elif role.startswith("reviewer"):
                 reviewer_duration_sec += dur
@@ -525,7 +540,9 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
             if tok is not None:
                 tokens_reported_runs += 1
                 total_tokens += tok
-                if role == "builder":
+                if is_investigator:
+                    investigator_tokens += tok
+                elif role == "builder":
                     builder_tokens += tok
                 elif role.startswith("reviewer"):
                     reviewer_tokens += tok
@@ -619,7 +636,8 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                 outcome_detail = "incomplete"
                 blocker_kind = None
             else:
-                last_cat, last_det, last_blk = classify_run_outcome(c_runs[-1])
+                outcome_runs = blocking_runs if blocking_runs else c_runs
+                last_cat, last_det, last_blk = classify_run_outcome(outcome_runs[-1])
                 if last_cat == "blocked":
                     outcome_category, outcome_detail, blocker_kind = last_cat, last_det, last_blk
                 elif last_cat == "failed":
@@ -670,9 +688,14 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                 "runs": {
                     "total": len(c_runs),
                     "builder": len(builder_runs),
+                    "reviewer": len(pass1_runs) + len(pass2_runs),
                     "pass1_visual": len(pass1_runs),
                     "pass2_binary": len(pass2_runs),
+                    "investigator": len(investigator_runs),
                 },
+                "investigator_runs": len(investigator_runs),
+                "investigator_tokens": investigator_tokens,
+                "investigator_duration_sec": round(investigator_duration_sec, 2),
                 "builder_retries": builder_retries,
                 "reviewer_retries": reviewer_retries,
                 "escalations": escalations,
@@ -681,11 +704,13 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                     "total": round(total_duration_sec, 2),
                     "builder": round(builder_duration_sec, 2),
                     "reviewer": round(reviewer_duration_sec, 2),
+                    "investigator": round(investigator_duration_sec, 2),
                 },
                 "tokens": {
                     "total": total_tokens if tokens_reported_runs > 0 else None,
                     "builder": builder_tokens if tokens_reported_runs > 0 else None,
                     "reviewer": reviewer_tokens if tokens_reported_runs > 0 else None,
+                    "investigator": investigator_tokens if tokens_reported_runs > 0 else None,
                     "reported_runs": tokens_reported_runs,
                     "total_runs": len(c_runs),
                     "complete_coverage": len(c_runs) > 0 and tokens_reported_runs == len(c_runs),
@@ -1309,7 +1334,8 @@ def summarize_ledger_fast(ledger_path: pathlib.Path | str) -> dict[str, Any]:
     cycle_ids: set[str] = set()
 
     for rec in runs_list:
-        role = str(rec.get("role", "unknown"))
+        is_investigator = _is_investigator_run(rec)
+        role = "investigator" if is_investigator else str(rec.get("role", "unknown"))
         bucket = by_role.setdefault(role, {"runs": 0, "cost_usd": 0.0, "tokens": 0, "duration_sec": 0.0})
         bucket["runs"] += 1
         c = _extract_api_equiv_cost(rec) or 0.0
@@ -1323,7 +1349,8 @@ def summarize_ledger_fast(ledger_path: pathlib.Path | str) -> dict[str, Any]:
         cid = str(rec.get("cycle_id") or "").strip()
         if cid:
             cycle_ids.add(cid)
-            last_run_by_cycle[cid] = rec
+            if not is_investigator or cid not in last_run_by_cycle:
+                last_run_by_cycle[cid] = rec
 
     latest_outcome_by_cycle: dict[str, dict[str, Any]] = {}
     for ev in outcomes_list:
@@ -1413,6 +1440,22 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"token coverage=`{dq['tokens_coverage']}`, "
         f"API-equiv USD coverage=`{dq['api_equivalent_cost_coverage']}`"
     )
+    inv_cycles = [
+        c
+        for c in report.get("cycles", [])
+        if int(c.get("investigator_runs") or (c.get("runs") or {}).get("investigator") or 0) > 0
+    ]
+    if inv_cycles:
+        inv_runs_total = sum(
+            int(c.get("investigator_runs") or (c.get("runs") or {}).get("investigator") or 0)
+            for c in inv_cycles
+        )
+        inv_tok_total = sum(int(c.get("investigator_tokens") or 0) for c in inv_cycles)
+        inv_dur_total = sum(float(c.get("investigator_duration_sec") or 0.0) for c in inv_cycles)
+        lines.append(
+            f"- **Investigator Breakdown (non-blocking):** `{inv_runs_total}` run(s) | "
+            f"`{_fmt_int(inv_tok_total)}` tokens | `{inv_dur_total:.1f}s` duration"
+        )
     lines.append("")
 
     lines.append("## Cost & Quota Accounting Separation")
@@ -1519,6 +1562,20 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 f"`{c['outcome_category']}:{c['outcome_detail']}` |"
             )
         lines.append("")
+
+        if inv_cycles:
+            lines.append("### Investigator Breakdown (Non-Blocking)")
+            lines.append("")
+            lines.append("| Cycle ID | Inv Runs | Inv Duration (s) | Inv Tokens |")
+            lines.append("| :--- | ---: | ---: | ---: |")
+            for c in inv_cycles:
+                ir = int(c.get("investigator_runs") or (c.get("runs") or {}).get("investigator") or 0)
+                id_sec = float(c.get("investigator_duration_sec") or 0.0)
+                itok = int(c.get("investigator_tokens") or 0)
+                lines.append(
+                    f"| `{c['cycle_id']}` | {ir} | {id_sec:.1f} | {_fmt_int(itok)} |"
+                )
+            lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
 

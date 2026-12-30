@@ -44,10 +44,12 @@ RULE_HEADING = "TRIAD orchestration"
 RULE_BODY = (
     "For multi-file, architectural, or non-trivial engineering work (or when explicitly requested), "
     "use the `triad-orchestrator` skill (`~/.agents/skills/triad-orchestrator/SKILL.md`) and the "
-    "global `triad` CLI to coordinate a single-writer Builder CLI and an isolated read-only "
-    "cross-family Reviewer CLI. Skip TRIAD for pure Q&A or when already running inside a TRIAD "
-    "Builder/Reviewer session; inside any TRIAD workflow, keep the Orchestrator non-mutating and "
-    "route even zero-taste/mechanical project edits through Builder at mandatory `--effort low` "
+    "global `triad` CLI to coordinate a single-writer Builder CLI (`triad builder`), an isolated "
+    "read-only cross-family Reviewer CLI (`triad reviewer`), and an optional read-only Investigator "
+    "CLI (`triad investigator`) for deep (>2-step) discovery, log triage, or codebase investigation. "
+    "Skip TRIAD for pure Q&A or when already running inside a TRIAD Builder/Reviewer/Investigator "
+    "session; inside any TRIAD workflow, keep the Orchestrator non-mutating and route even "
+    "zero-taste/mechanical project edits through Builder at mandatory `--effort low` "
     "(any model/engine). Prefer a repo-local profile (`.runtime/triad*.profile.json` or "
     "`.triad/profile.json`) when present; otherwise fall back to "
     "`~/.config/triad/default.profile.json` or `triad init` / `--profile auto`."
@@ -92,6 +94,22 @@ def default_global_profile_dict() -> dict[str, Any]:
             "max_passes": 2,
             "max_ledger_tokens": 250000,
             "max_images": 6,
+        },
+        "investigator": {
+            "engine": "codex",
+            "default_model": "gpt-6.3-astra",
+            "models": {
+                "codex": "gpt-6.3-astra",
+                "claude": "claude-opus-5-6",
+                "agy": "gemini-4-neon-high",
+                "omp": "antigravity-cli/gemini-helium",
+            },
+            "effort_range": ["low", "high"],
+            "effort_ranges": {"codex": ["low", "high"]},
+            "timeout_sec": 600,
+            "ephemeral": True,
+            "no_shell": False,
+            "omp_allow_bash": False,
         },
         "effort_signals": {
             "low": [
