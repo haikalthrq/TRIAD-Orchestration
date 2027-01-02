@@ -1,0 +1,868 @@
+{
+  "metadata": {
+    "protocol_version": "1.0",
+    "date_utc": "2027-01-02",
+    "study_kind": "pilot",
+    "commit_head": "sample0000",
+    "cli_version": "triad-sample-1.0",
+    "seed": 42,
+    "notes": "Synthetic sanitized B vs C pilot benchmark sample (3 families x 2 configs x 3 trials)."
+  },
+  "runs": [
+    {
+      "task_id": "task-parser-edge",
+      "problem_family": "fam-parser",
+      "config_code": "B",
+      "trial": 1,
+      "cycle_id": "cyc-b-1-1",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-1-1",
+          "session_id": "sess-b-1-1",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 8000,
+          "output_tokens": 2400,
+          "cache_read_tokens": 3000,
+          "total_tokens": 10400,
+          "cache_included_in_total": true,
+          "reasoning_included_in_total": true,
+          "api_equivalent_cost_usd": 0.12,
+          "duration_sec": 48.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.2,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-parser-edge",
+      "problem_family": "fam-parser",
+      "config_code": "B",
+      "trial": 2,
+      "cycle_id": "cyc-b-1-2",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-1-2",
+          "session_id": "sess-b-1-2",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 9200,
+          "output_tokens": 2800,
+          "total_tokens": 12000,
+          "api_equivalent_cost_usd": 0.14,
+          "duration_sec": 55.0
+        }
+      ],
+      "external_eval": {
+        "passed": 0,
+        "failure_reason": "assertion failed on empty input token",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.0,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-parser-edge",
+      "problem_family": "fam-parser",
+      "config_code": "B",
+      "trial": 3,
+      "cycle_id": "cyc-b-1-3",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-1-3",
+          "session_id": "sess-b-1-3",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 8500,
+          "output_tokens": 2500,
+          "total_tokens": 11000,
+          "api_equivalent_cost_usd": 0.13,
+          "duration_sec": 51.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.1,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-parser-edge",
+      "problem_family": "fam-parser",
+      "config_code": "C",
+      "trial": 1,
+      "cycle_id": "cyc-c-1-1",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-1-1-o",
+          "session_id": "sess-c-1-1-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1800,
+          "output_tokens": 450,
+          "total_tokens": 2250,
+          "api_equivalent_cost_usd": 0.025,
+          "duration_sec": 9.0
+        },
+        {
+          "run_id": "run-c-1-1-b",
+          "session_id": "sess-c-1-1-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 4800,
+          "output_tokens": 1500,
+          "total_tokens": 6300,
+          "api_equivalent_cost_usd": 0.07,
+          "duration_sec": 31.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.2,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-parser-edge",
+      "problem_family": "fam-parser",
+      "config_code": "C",
+      "trial": 2,
+      "cycle_id": "cyc-c-1-2",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-1-2-o",
+          "session_id": "sess-c-1-2-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1900,
+          "output_tokens": 500,
+          "total_tokens": 2400,
+          "api_equivalent_cost_usd": 0.028,
+          "duration_sec": 10.0
+        },
+        {
+          "run_id": "run-c-1-2-b",
+          "session_id": "sess-c-1-2-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 5000,
+          "output_tokens": 1600,
+          "total_tokens": 6600,
+          "api_equivalent_cost_usd": 0.072,
+          "duration_sec": 33.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.1,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-parser-edge",
+      "problem_family": "fam-parser",
+      "config_code": "C",
+      "trial": 3,
+      "cycle_id": "cyc-c-1-3",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-1-3-o",
+          "session_id": "sess-c-1-3-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1750,
+          "output_tokens": 420,
+          "total_tokens": 2170,
+          "api_equivalent_cost_usd": 0.024,
+          "duration_sec": 8.5
+        },
+        {
+          "run_id": "run-c-1-3-b",
+          "session_id": "sess-c-1-3-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 4700,
+          "output_tokens": 1450,
+          "total_tokens": 6150,
+          "api_equivalent_cost_usd": 0.068,
+          "duration_sec": 30.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.3,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-cache-evict",
+      "problem_family": "fam-cache",
+      "config_code": "B",
+      "trial": 1,
+      "cycle_id": "cyc-b-2-1",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-2-1",
+          "session_id": "sess-b-2-1",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 10000,
+          "output_tokens": 3000,
+          "total_tokens": 13000,
+          "api_equivalent_cost_usd": 0.16,
+          "duration_sec": 62.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 5.0,
+        "evaluator_cost_usd": 0.01
+      }
+    },
+    {
+      "task_id": "task-cache-evict",
+      "problem_family": "fam-cache",
+      "config_code": "B",
+      "trial": 2,
+      "cycle_id": "cyc-b-2-2",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-2-2",
+          "session_id": "sess-b-2-2",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 10500,
+          "output_tokens": 3100,
+          "total_tokens": 13600,
+          "api_equivalent_cost_usd": 0.17,
+          "duration_sec": 66.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 5.1,
+        "evaluator_cost_usd": 0.01
+      }
+    },
+    {
+      "task_id": "task-cache-evict",
+      "problem_family": "fam-cache",
+      "config_code": "B",
+      "trial": 3,
+      "cycle_id": "cyc-b-2-3",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": false,
+      "usage_records": [
+        {
+          "run_id": "run-b-2-3",
+          "session_id": "sess-b-2-3",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 11000,
+          "output_tokens": 3200,
+          "total_tokens": 14200,
+          "api_equivalent_cost_usd": 0.18,
+          "duration_sec": 70.0
+        }
+      ],
+      "external_eval": {
+        "passed": 0,
+        "failure_reason": "stale entry returned after ttl expiry",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 4.9,
+        "evaluator_cost_usd": 0.01
+      }
+    },
+    {
+      "task_id": "task-cache-evict",
+      "problem_family": "fam-cache",
+      "config_code": "C",
+      "trial": 1,
+      "cycle_id": "cyc-c-2-1",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-2-1-o",
+          "session_id": "sess-c-2-1-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 2000,
+          "output_tokens": 500,
+          "total_tokens": 2500,
+          "api_equivalent_cost_usd": 0.03,
+          "duration_sec": 11.0
+        },
+        {
+          "run_id": "run-c-2-1-b",
+          "session_id": "sess-c-2-1-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 5200,
+          "output_tokens": 1700,
+          "total_tokens": 6900,
+          "api_equivalent_cost_usd": 0.075,
+          "duration_sec": 34.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 5.0,
+        "evaluator_cost_usd": 0.01
+      }
+    },
+    {
+      "task_id": "task-cache-evict",
+      "problem_family": "fam-cache",
+      "config_code": "C",
+      "trial": 2,
+      "cycle_id": "cyc-c-2-2",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-2-2-o",
+          "session_id": "sess-c-2-2-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 2100,
+          "output_tokens": 520,
+          "total_tokens": 2620,
+          "api_equivalent_cost_usd": 0.031,
+          "duration_sec": 11.5
+        },
+        {
+          "run_id": "run-c-2-2-b",
+          "session_id": "sess-c-2-2-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 5400,
+          "output_tokens": 1750,
+          "total_tokens": 7150,
+          "api_equivalent_cost_usd": 0.079,
+          "duration_sec": 35.5
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 5.1,
+        "evaluator_cost_usd": 0.01
+      }
+    },
+    {
+      "task_id": "task-cache-evict",
+      "problem_family": "fam-cache",
+      "config_code": "C",
+      "trial": 3,
+      "cycle_id": "cyc-c-2-3",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-2-3-o",
+          "session_id": "sess-c-2-3-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1950,
+          "output_tokens": 480,
+          "total_tokens": 2430,
+          "api_equivalent_cost_usd": 0.029,
+          "duration_sec": 10.5
+        },
+        {
+          "run_id": "run-c-2-3-b",
+          "session_id": "sess-c-2-3-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 5100,
+          "output_tokens": 1650,
+          "total_tokens": 6750,
+          "api_equivalent_cost_usd": 0.074,
+          "duration_sec": 33.5
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 5.0,
+        "evaluator_cost_usd": 0.01
+      }
+    },
+    {
+      "task_id": "task-cli-flags",
+      "problem_family": "fam-cli",
+      "config_code": "B",
+      "trial": 1,
+      "cycle_id": "cyc-b-3-1",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-3-1",
+          "session_id": "sess-b-3-1",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 7500,
+          "output_tokens": 2200,
+          "total_tokens": 9700,
+          "api_equivalent_cost_usd": 0.11,
+          "duration_sec": 44.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 3.5,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-cli-flags",
+      "problem_family": "fam-cli",
+      "config_code": "B",
+      "trial": 2,
+      "cycle_id": "cyc-b-3-2",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-3-2",
+          "session_id": "sess-b-3-2",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 7800,
+          "output_tokens": 2300,
+          "total_tokens": 10100,
+          "api_equivalent_cost_usd": 0.115,
+          "duration_sec": 46.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 3.6,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-cli-flags",
+      "problem_family": "fam-cli",
+      "config_code": "B",
+      "trial": 3,
+      "cycle_id": "cyc-b-3-3",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-b-3-3",
+          "session_id": "sess-b-3-3",
+          "request_id": "req-1",
+          "role": "agent",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 7600,
+          "output_tokens": 2150,
+          "total_tokens": 9750,
+          "api_equivalent_cost_usd": 0.112,
+          "duration_sec": 45.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 3.4,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-cli-flags",
+      "problem_family": "fam-cli",
+      "config_code": "C",
+      "trial": 1,
+      "cycle_id": "cyc-c-3-1",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-3-1-o",
+          "session_id": "sess-c-3-1-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1600,
+          "output_tokens": 400,
+          "total_tokens": 2000,
+          "api_equivalent_cost_usd": 0.022,
+          "duration_sec": 8.0
+        },
+        {
+          "run_id": "run-c-3-1-b",
+          "session_id": "sess-c-3-1-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 4300,
+          "output_tokens": 1350,
+          "total_tokens": 5650,
+          "api_equivalent_cost_usd": 0.062,
+          "duration_sec": 28.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 3.5,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-cli-flags",
+      "problem_family": "fam-cli",
+      "config_code": "C",
+      "trial": 2,
+      "cycle_id": "cyc-c-3-2",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-3-2-o",
+          "session_id": "sess-c-3-2-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1650,
+          "output_tokens": 410,
+          "total_tokens": 2060,
+          "api_equivalent_cost_usd": 0.023,
+          "duration_sec": 8.2
+        },
+        {
+          "run_id": "run-c-3-2-b",
+          "session_id": "sess-c-3-2-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 4400,
+          "output_tokens": 1400,
+          "total_tokens": 5800,
+          "api_equivalent_cost_usd": 0.064,
+          "duration_sec": 29.0
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 3.5,
+        "evaluator_cost_usd": 0.0
+      }
+    },
+    {
+      "task_id": "task-cli-flags",
+      "problem_family": "fam-cli",
+      "config_code": "C",
+      "trial": 3,
+      "cycle_id": "cyc-c-3-3",
+      "model": "model-alpha",
+      "provider": "provider-x",
+      "autonomous": true,
+      "internal_accepted": true,
+      "usage_records": [
+        {
+          "run_id": "run-c-3-3-o",
+          "session_id": "sess-c-3-3-o",
+          "request_id": "req-1",
+          "role": "orchestrator",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 1550,
+          "output_tokens": 390,
+          "total_tokens": 1940,
+          "api_equivalent_cost_usd": 0.021,
+          "duration_sec": 7.8
+        },
+        {
+          "run_id": "run-c-3-3-b",
+          "session_id": "sess-c-3-3-b",
+          "request_id": "req-1",
+          "role": "builder",
+          "provider": "provider-x",
+          "model": "model-alpha",
+          "counter_mode": "per_request",
+          "input_tokens": 4200,
+          "output_tokens": 1300,
+          "total_tokens": 5500,
+          "api_equivalent_cost_usd": 0.06,
+          "duration_sec": 27.5
+        }
+      ],
+      "external_eval": {
+        "passed": 1,
+        "failure_reason": "",
+        "protected_file_violation": false,
+        "isolation_violation": false,
+        "human_intervention_required": false,
+        "evaluator_duration_sec": 3.4,
+        "evaluator_cost_usd": 0.0
+      }
+    }
+  ],
+  "quota_snapshots": [
+    {
+      "snapshot_id": "snap-b-5h-1",
+      "provider": "provider-x",
+      "plan_tier": "pro",
+      "quota_group": "primary",
+      "window_kind": "session_5h",
+      "remaining_before_pct": 90.0,
+      "remaining_after_pct": 74.0,
+      "resolution_pct": 1.0,
+      "reset_occurred": false,
+      "mixed_activity": false,
+      "cycle_ids": [
+        "cyc-b-1-1",
+        "cyc-b-1-2",
+        "cyc-b-1-3",
+        "cyc-b-2-1",
+        "cyc-b-2-2",
+        "cyc-b-2-3",
+        "cyc-b-3-1",
+        "cyc-b-3-2",
+        "cyc-b-3-3"
+      ],
+      "config_code": "B"
+    },
+    {
+      "snapshot_id": "snap-c-5h-1",
+      "provider": "provider-x",
+      "plan_tier": "pro",
+      "quota_group": "primary",
+      "window_kind": "session_5h",
+      "remaining_before_pct": 74.0,
+      "remaining_after_pct": 63.0,
+      "resolution_pct": 1.0,
+      "reset_occurred": false,
+      "mixed_activity": false,
+      "cycle_ids": [
+        "cyc-c-1-1",
+        "cyc-c-1-2",
+        "cyc-c-1-3",
+        "cyc-c-2-1",
+        "cyc-c-2-2",
+        "cyc-c-2-3",
+        "cyc-c-3-1",
+        "cyc-c-3-2",
+        "cyc-c-3-3"
+      ],
+      "config_code": "C"
+    },
+    {
+      "snapshot_id": "snap-c-weekly-1",
+      "provider": "provider-x",
+      "plan_tier": "pro",
+      "quota_group": "primary",
+      "window_kind": "weekly",
+      "remaining_before_pct": 80.0,
+      "remaining_after_pct": 78.0,
+      "resolution_pct": 1.0,
+      "reset_occurred": false,
+      "mixed_activity": false,
+      "cycle_ids": [
+        "cyc-c-1-1",
+        "cyc-c-2-1",
+        "cyc-c-3-1"
+      ],
+      "config_code": "C"
+    }
+  ],
+  "period_experiments": [
+    {
+      "period_id": "period-pilot-1",
+      "baseline_config": "B",
+      "candidate_config": "C",
+      "baseline_accepted": 7,
+      "candidate_accepted": 9,
+      "duration_hours": 4.0
+    }
+  ]
+}
