@@ -114,12 +114,14 @@ _SHADOW_REC_ALLOWED_KEYS = (
     "cycle_id",
 )
 
+_PRIVACY_SEG = r"[\w.()+-]+(?:'[\w.()+-]+)*"
 _PRIVACY_PATH_PATTERNS = (
-    re.compile(r"file://[^\r\n\"'`,;|<>\]}]+", re.IGNORECASE),
-    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n\"'`,;|<>\]}]+"),
-    re.compile(r"\\\\[^\r\n\"'`,;|<>\]}]+"),
-    re.compile(r"(?<![A-Za-z0-9/])/(?:home|Users|mnt|tmp|var|opt|etc|root|srv|private|Volumes|usr|bin|lib|proc|dev|sys|workspace)/[^\r\n\"'`,;|<>\]}]*"),
-    re.compile(r"(?<![A-Za-z0-9/:-])/(?![/\s])(?:[A-Za-z0-9._()+-]+(?: [A-Za-z0-9._()+-]+)*/)+(?:[A-Za-z0-9._()+-]+(?: [A-Za-z0-9._()+-]+)*)?"),
+    re.compile(r"file://(?:[^\r\n\"'`,;|<>\]}]|'(?=[\w.()+-]))+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\r\n\"'`,;|<>\]}]|'(?=[\w.()+-]))+"),
+    re.compile(r"\\\\(?:[^\r\n\"'`,;|<>\]}]|'(?=[\w.()+-]))+"),
+    re.compile(r"(?<![A-Za-z0-9/])/(?:home|Users|mnt|tmp|var|opt|etc|root|srv|private|Volumes|usr|bin|lib|proc|dev|sys|workspace)/(?:[^\r\n\"'`,;|<>\]}]|'(?=[\w.()+-]))*"),
+    re.compile(rf"(?<![^\W_])(?<![/-])/(?![/\s]){_PRIVACY_SEG}(?: (?!\(){_PRIVACY_SEG})*(?:/{_PRIVACY_SEG}(?: (?!\(){_PRIVACY_SEG})*)+/?"),
+    re.compile(r"(?:^|(?<=[\s\"'(\[{:=|,;]))/(?![/\s])(?:(?:\.[\w.()+-]+)|[\w()+-]|'(?=[\w.()+-]))+"),
 )
 
 

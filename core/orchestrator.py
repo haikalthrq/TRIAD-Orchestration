@@ -41,6 +41,11 @@ except ImportError:
     import auto_profile as _auto_profile  # type: ignore[no-redef]
 
 try:
+    from core import benchmark as _benchmark
+except ImportError:
+    import benchmark as _benchmark  # type: ignore[no-redef]
+
+try:
     from core import capabilities as _capabilities
 except ImportError:
     import capabilities as _capabilities  # type: ignore[no-redef]
@@ -5632,6 +5637,65 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    action = args.benchmark_action
+    try:
+        if action == "schedule":
+            tasks_path = pathlib.Path(args.tasks)
+            if not tasks_path.is_file():
+                raise ValueError(f"Tasks file not found: {tasks_path}")
+            tasks_raw = json.loads(tasks_path.read_text(encoding="utf-8"))
+            if isinstance(tasks_raw, dict) and isinstance(tasks_raw.get("tasks"), list):
+                tasks = tasks_raw["tasks"]
+            elif isinstance(tasks_raw, list):
+                tasks = tasks_raw
+            else:
+                raise ValueError("Tasks JSON must be a list of task objects or an object with a 'tasks' list")
+            configs = [c.strip() for c in str(args.configs).split(",") if c.strip()]
+            result = _benchmark.generate_paired_schedule(
+                tasks,
+                configs=configs,
+                trials=args.trials,
+                seed=args.seed,
+            )
+            rendered = json.dumps(result, indent=2) + "\n"
+        elif action == "analyze":
+            bundle_path = pathlib.Path(args.bundle)
+            if not bundle_path.is_file():
+                raise ValueError(f"Bundle file not found: {bundle_path}")
+            bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+            report = _benchmark.analyze_benchmark_bundle(
+                bundle,
+                baseline=args.baseline,
+                candidate=args.candidate,
+                n_resamples=args.resamples,
+                seed=args.seed,
+                min_quality_delta_pp=args.min_quality_delta,
+                max_cost_ratio=args.max_cost_ratio,
+            )
+            rendered = (
+                _benchmark.render_benchmark_markdown(report)
+                if args.format == "markdown"
+                else (json.dumps(report, indent=2) + "\n")
+            )
+        else:
+            raise ValueError(f"Unsupported benchmark action: {action!r}")
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        sys.stderr.write(f"benchmark {action} error: {exc}\n")
+        return 2
+
+    if args.out:
+        out_path = pathlib.Path(args.out)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"benchmark {action} output error: {exc}\n")
+            return 2
+    sys.stdout.write(rendered)
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     prof, _, _ = resolve_profile(args.profile, args.workdir) if args.workdir else ({}, "core-defaults", None)
     rep = inspect_workflow_state(
@@ -6019,6 +6083,29 @@ def main(argv: list[str] | None = None) -> int:
     pev.add_argument("--harness", default=None)
     pev.add_argument("--out", default=None, help="Optional output file path for the rendered report (does NOT modify profile.json)")
     pev.set_defaults(func=_cmd_eval)
+
+    pbm = sub.add_parser("benchmark", help="Paired workflow benchmark scheduling and quota-aware analysis harness")
+    pbm_sub = pbm.add_subparsers(dest="benchmark_action", required=True)
+
+    pbm_sched = pbm_sub.add_parser("schedule", help="Generate a deterministic, order-balanced paired execution schedule")
+    pbm_sched.add_argument("--tasks", required=True, help="Path to JSON file containing a list of task objects")
+    pbm_sched.add_argument("--configs", default="B,C", help="Comma-separated config codes (default: B,C)")
+    pbm_sched.add_argument("--trials", type=int, default=3, help="Number of trials per task (default: 3)")
+    pbm_sched.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
+    pbm_sched.add_argument("--out", default=None, help="Optional output file path for the generated JSON schedule")
+    pbm_sched.set_defaults(func=_cmd_benchmark)
+
+    pbm_ana = pbm_sub.add_parser("analyze", help="Analyze a paired benchmark JSON bundle with bootstrap CI and quota accounting")
+    pbm_ana.add_argument("--bundle", required=True, help="Path to paired benchmark JSON bundle")
+    pbm_ana.add_argument("--baseline", default="B", help="Baseline config code (default: B)")
+    pbm_ana.add_argument("--candidate", default="C", help="Candidate config code (default: C)")
+    pbm_ana.add_argument("--resamples", type=int, default=10000, help="Paired bootstrap resamples (default: 10000)")
+    pbm_ana.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
+    pbm_ana.add_argument("--min-quality-delta", type=float, default=-3.0, help="Minimum quality delta CI lower bound in percentage points (default: -3.0)")
+    pbm_ana.add_argument("--max-cost-ratio", type=float, default=0.90, help="Maximum API-equivalent cost ratio CI upper bound (default: 0.90)")
+    pbm_ana.add_argument("--format", choices=["json", "markdown"], default="json")
+    pbm_ana.add_argument("--out", default=None, help="Optional output file path for the rendered report")
+    pbm_ana.set_defaults(func=_cmd_benchmark)
 
     pst = sub.add_parser("status", help="Inspect persistent workflow state JSON and verify reviewer artifact freshness")
     pst.add_argument("--state-file", required=True, help="Path to persistent workflow state JSON written by --state-file")

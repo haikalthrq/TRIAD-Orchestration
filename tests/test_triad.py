@@ -17,7 +17,7 @@ from unittest import mock
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from core import auto_profile, diff_guard, install_global, make_contact_sheet, orchestrator
+from core import auto_profile, benchmark, diff_guard, install_global, make_contact_sheet, orchestrator
 
 
 class TestAdaptiveEffortClassifier(unittest.TestCase):
@@ -7446,6 +7446,1063 @@ class TestIssue22Phase21CapabilityMatrix(unittest.TestCase):
                 "omp": "TRIAD_OMP_EXE",
             },
         )
+
+
+class TestIssue10And11PairedBenchmark(unittest.TestCase):
+    def _make_usage(
+        self,
+        run_id: str,
+        role: str,
+        tokens: int,
+        cost_usd: float,
+        duration_sec: float = 10.0,
+        provider: str = "provider-x",
+        model: str = "model-alpha",
+    ) -> dict[str, object]:
+        return {
+            "run_id": run_id,
+            "session_id": f"sess-{run_id}",
+            "request_id": "req-1",
+            "role": role,
+            "provider": provider,
+            "model": model,
+            "counter_mode": "per_request",
+            "total_tokens": tokens,
+            "api_equivalent_cost_usd": cost_usd,
+            "duration_sec": duration_sec,
+        }
+
+    def test_generate_paired_schedule_deterministic_and_balanced(self) -> None:
+        tasks = [
+            {"task_id": "t1", "problem_family": "f1", "task_type": "bugfix"},
+            {"task_id": "t2", "problem_family": "f2", "task_type": "bugfix"},
+            {"task_id": "t3", "problem_family": "f3", "task_type": "feature"},
+            {"task_id": "t4", "problem_family": "f4", "task_type": "feature"},
+        ]
+        sched_a = benchmark.generate_paired_schedule(tasks, configs=("B", "C"), trials=3, seed=123)
+        sched_b = benchmark.generate_paired_schedule(tasks, configs=("B", "C"), trials=3, seed=123)
+        self.assertEqual(sched_a, sched_b)
+        self.assertEqual(sched_a["total_pairs"], 12)
+        self.assertEqual(sched_a["total_runs"], 24)
+        self.assertEqual(sched_a["order_balance"]["B"], 6)
+        self.assertEqual(sched_a["order_balance"]["C"], 6)
+
+    def test_deduplicate_and_account_usage_rules(self) -> None:
+        records = [
+            # Duplicate per-request record should be skipped once.
+            {
+                "run_id": "r1",
+                "session_id": "s1",
+                "request_id": "q1",
+                "role": "builder",
+                "provider": "provider-x",
+                "model": "model-alpha",
+                "counter_mode": "per_request",
+                "total_tokens": 1000,
+                "cache_read_tokens": 200,
+                "reasoning_tokens": 150,
+                "cache_included_in_total": True,
+                "reasoning_included_in_total": True,
+                "api_equivalent_cost_usd": 0.05,
+                "duration_sec": 12.0,
+            },
+            {
+                "run_id": "r1",
+                "session_id": "s1",
+                "request_id": "q1",
+                "role": "builder",
+                "provider": "provider-x",
+                "model": "model-alpha",
+                "counter_mode": "per_request",
+                "total_tokens": 1000,
+                "api_equivalent_cost_usd": 0.05,
+                "duration_sec": 12.0,
+            },
+            # Excluded cache & reasoning tokens must be added once.
+            {
+                "run_id": "r2",
+                "session_id": "s2",
+                "request_id": "q2",
+                "role": "builder",
+                "provider": "provider-x",
+                "model": "model-alpha",
+                "counter_mode": "per_request",
+                "total_tokens": 500,
+                "cache_read_tokens": 100,
+                "cache_write_tokens": 50,
+                "reasoning_tokens": 75,
+                "cache_included_in_total": False,
+                "reasoning_included_in_total": False,
+                "api_equivalent_cost_usd": 0.02,
+                "actual_billed_usd": 0.015,
+                "additional_credits_usd": 0.005,
+                "duration_sec": 5.0,
+            },
+            # Cumulative snapshots sharing (session_id, role, model) must NOT be summed.
+            {
+                "run_id": "r3",
+                "session_id": "s3",
+                "request_id": "snap-1",
+                "sequence": 1,
+                "role": "orchestrator",
+                "provider": "provider-x",
+                "model": "model-alpha",
+                "counter_mode": "cumulative",
+                "total_tokens": 400,
+                "api_equivalent_cost_usd": 0.01,
+                "duration_sec": 4.0,
+            },
+            {
+                "run_id": "r3",
+                "session_id": "s3",
+                "request_id": "snap-2",
+                "sequence": 2,
+                "role": "orchestrator",
+                "provider": "provider-x",
+                "model": "model-alpha",
+                "counter_mode": "cumulative",
+                "total_tokens": 900,
+                "api_equivalent_cost_usd": 0.025,
+                "duration_sec": 9.0,
+            },
+        ]
+        res = benchmark.deduplicate_and_account_usage(records)
+        # r1=1000 + r2=(500+100+50+75=725) + r3_cum_max=900 -> 2625
+        self.assertEqual(res["total_tokens"], 2625)
+        self.assertEqual(res["duplicate_records_skipped"], 1)
+        self.assertAlmostEqual(res["api_equivalent_cost_usd"], 0.095, places=6)
+        self.assertAlmostEqual(res["actual_billed_usd"], 0.015, places=6)
+        self.assertAlmostEqual(res["additional_credits_usd"], 0.005, places=6)
+        self.assertAlmostEqual(res["workflow_duration_sec"], 26.0, places=4)
+        self.assertEqual(res["roles_observed"], ["builder", "orchestrator"])
+
+    def test_evaluate_quota_snapshots_isolation_and_unmeasured_states(self) -> None:
+        snapshots = [
+            {
+                "snapshot_id": "s-ok",
+                "config_code": "C",
+                "provider": "provider-x",
+                "plan_tier": "pro",
+                "quota_group": "primary",
+                "window_kind": "session_5h",
+                "remaining_before_pct": 80.0,
+                "remaining_after_pct": 72.0,
+                "resolution_pct": 1.0,
+                "cycle_ids": ["c1", "c2"],
+            },
+            # Duplicate snapshot_id must be skipped.
+            {
+                "snapshot_id": "s-ok",
+                "config_code": "C",
+                "provider": "provider-x",
+                "plan_tier": "pro",
+                "quota_group": "primary",
+                "window_kind": "session_5h",
+                "remaining_before_pct": 80.0,
+                "remaining_after_pct": 72.0,
+                "resolution_pct": 1.0,
+                "cycle_ids": ["c1", "c2"],
+            },
+            {
+                "snapshot_id": "s-round",
+                "config_code": "C",
+                "provider": "provider-x",
+                "plan_tier": "pro",
+                "quota_group": "primary",
+                "window_kind": "weekly",
+                "remaining_before_pct": 60.0,
+                "remaining_after_pct": 60.0,
+                "resolution_pct": 1.0,
+                "cycle_ids": ["c1"],
+            },
+            {
+                "snapshot_id": "s-reset",
+                "config_code": "C",
+                "provider": "provider-x",
+                "plan_tier": "pro",
+                "quota_group": "primary",
+                "window_kind": "session_5h",
+                "remaining_before_pct": 20.0,
+                "remaining_after_pct": 100.0,
+                "reset_occurred": True,
+            },
+            {
+                "snapshot_id": "s-mixed",
+                "config_code": "C",
+                "provider": "provider-x",
+                "plan_tier": "pro",
+                "quota_group": "primary",
+                "window_kind": "session_5h",
+                "remaining_before_pct": 50.0,
+                "remaining_after_pct": 40.0,
+                "mixed_activity": True,
+            },
+            {
+                "snapshot_id": "s-refill",
+                "config_code": "B",
+                "provider": "provider-y",
+                "plan_tier": "team",
+                "quota_group": "secondary",
+                "window_kind": "session_5h",
+                "remaining_before_pct": 30.0,
+                "remaining_after_pct": 55.0,
+            },
+        ]
+        res = benchmark.evaluate_quota_snapshots(snapshots)
+        self.assertEqual(res["duplicate_snapshots_skipped"], 1)
+        by_id = {s["snapshot_id"]: s for s in res["snapshots"]}
+        self.assertTrue(by_id["s-ok"]["measured"])
+        self.assertEqual(by_id["s-ok"]["delta_pct"], 8.0)
+        self.assertFalse(by_id["s-ok"]["rounding_caveat"])
+        self.assertTrue(by_id["s-round"]["measured"])
+        self.assertEqual(by_id["s-round"]["delta_pct"], 0.0)
+        self.assertTrue(by_id["s-round"]["rounding_caveat"])
+        self.assertEqual(by_id["s-reset"]["unmeasured_reason"], "quota_reset")
+        self.assertEqual(by_id["s-mixed"]["unmeasured_reason"], "mixed_activity")
+        self.assertEqual(by_id["s-refill"]["unmeasured_reason"], "unflagged_reset_or_refill")
+        # Strictly separated groups: never summed across providers or windows.
+        self.assertIn("C|provider-x|primary|session_5h", res["groups"])
+        self.assertIn("C|provider-x|primary|weekly", res["groups"])
+        self.assertIn("B|provider-y|secondary|session_5h", res["groups"])
+        self.assertEqual(res["groups"]["C|provider-x|primary|session_5h"]["total_delta_pct"], 8.0)
+        self.assertEqual(res["groups"]["C|provider-x|primary|weekly"]["total_delta_pct"], 0.0)
+        self.assertIsNone(res["groups"]["B|provider-y|secondary|session_5h"]["total_delta_pct"])
+
+    def test_autonomous_failure_overrides_evaluator_separation_and_zero_denom(self) -> None:
+        bundle = {
+            "metadata": {"study_kind": "main", "protocol_version": "1.0"},
+            "runs": [
+                {
+                    "task_id": "t1",
+                    "config_code": "B",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "autonomous": True,
+                    "internal_accepted": True,
+                    "usage_records": [self._make_usage("b1", "agent", 1000, 0.10, duration_sec=20.0)],
+                    "external_eval": {
+                        "passed": 1,
+                        "protected_file_violation": True,
+                        "evaluator_duration_sec": 7.5,
+                        "evaluator_cost_usd": 0.03,
+                    },
+                },
+                {
+                    "task_id": "t2",
+                    "config_code": "B",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "autonomous": True,
+                    "usage_records": [self._make_usage("b2", "agent", 1000, 0.10, duration_sec=20.0)],
+                    "external_eval": {
+                        "passed": 1,
+                        "isolation_violation": True,
+                        "evaluator_duration_sec": 2.5,
+                        "evaluator_cost_usd": 0.01,
+                    },
+                },
+                {
+                    "task_id": "t3",
+                    "config_code": "B",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "autonomous": True,
+                    "usage_records": [self._make_usage("b3", "agent", 1000, 0.10, duration_sec=20.0)],
+                    "external_eval": {
+                        "passed": 1,
+                        "human_intervention_required": True,
+                        "evaluator_duration_sec": 1.0,
+                        "evaluator_cost_usd": 0.0,
+                    },
+                },
+                {
+                    "task_id": "t1",
+                    "config_code": "C",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "usage_records": [
+                        self._make_usage("c1-o", "orchestrator", 300, 0.02, duration_sec=5.0),
+                        self._make_usage("c1-b", "builder", 500, 0.04, duration_sec=10.0),
+                    ],
+                    "external_eval": {"passed": 1, "evaluator_duration_sec": 3.0, "evaluator_cost_usd": 0.01},
+                },
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, baseline="B", candidate="C", n_resamples=200, seed=7)
+        b = rep["config_summaries"]["B"]
+        self.assertEqual(b["accepted_runs"], 0)
+        self.assertEqual(b["enforced_failure_overrides"], 3)
+        self.assertEqual(b["review_false_accept_count"], 1)
+        self.assertIsNone(b["tokens_per_accepted"])
+        self.assertEqual(b["tokens_per_accepted_status"], "no_accepted_runs")
+        self.assertIsNone(b["cost_per_accepted_usd"])
+        self.assertEqual(b["cost_per_accepted_status"], "no_accepted_runs")
+        # Evaluator cost & duration remain separate from workflow cost & duration.
+        self.assertAlmostEqual(b["workflow_duration_total_sec"], 60.0)
+        self.assertAlmostEqual(b["total_api_equivalent_cost_usd"], 0.30)
+        self.assertAlmostEqual(b["evaluator_duration_total_sec"], 11.0)
+        self.assertAlmostEqual(b["evaluator_cost_total_usd"], 0.04)
+
+    def test_missing_role_telemetry_holds_promotion(self) -> None:
+        bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {
+                    "task_id": "t1",
+                    "config_code": "B",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "usage_records": [self._make_usage("b1", "agent", 2000, 0.20)],
+                    "external_eval": {"passed": 1},
+                },
+                {
+                    "task_id": "t1",
+                    "config_code": "C",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    # Missing orchestrator role!
+                    "usage_records": [self._make_usage("c1-b", "builder", 800, 0.08)],
+                    "external_eval": {"passed": 1},
+                },
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, baseline="B", candidate="C", n_resamples=200, seed=1)
+        self.assertFalse(rep["config_summaries"]["C"]["telemetry_complete"])
+        self.assertEqual(rep["config_summaries"]["C"]["missing_role_runs"], 1)
+        self.assertEqual(rep["paired_comparison"]["overall_status"], "incomplete_telemetry")
+        self.assertIsNone(rep["paired_comparison"]["token_savings_pct"])
+        self.assertEqual(rep["paired_comparison"]["token_savings_reason"], "incomplete_telemetry")
+
+    def test_cross_model_comparison_suppresses_token_savings(self) -> None:
+        bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {
+                    "task_id": "t1",
+                    "config_code": "B",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "usage_records": [self._make_usage("b1", "agent", 2000, 0.20, model="model-alpha")],
+                    "external_eval": {"passed": 1},
+                },
+                {
+                    "task_id": "t1",
+                    "config_code": "C",
+                    "trial": 1,
+                    "model": "model-beta",
+                    "usage_records": [
+                        self._make_usage("c1-o", "orchestrator", 300, 0.02, model="model-beta"),
+                        self._make_usage("c1-b", "builder", 500, 0.05, model="model-beta"),
+                    ],
+                    "external_eval": {"passed": 1},
+                },
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, baseline="B", candidate="C", n_resamples=200, seed=2)
+        self.assertFalse(rep["paired_comparison"]["same_model_comparison"])
+        self.assertIsNone(rep["paired_comparison"]["token_savings_pct"])
+        self.assertEqual(
+            rep["paired_comparison"]["token_savings_reason"],
+            "cross_model_comparison_not_directly_comparable",
+        )
+
+    def test_paired_bootstrap_ci_verdicts_and_pilot_guard(self) -> None:
+        good_fams = [
+            {
+                "problem_family": f"fam-{i}",
+                "tasks": [
+                    {
+                        "task_id": f"t-{i}",
+                        "baseline_pass_rate": 0.8,
+                        "candidate_pass_rate": 0.9,
+                        "baseline_cost": 1.0,
+                        "candidate_cost": 0.6,
+                        "baseline_accepted": 4,
+                        "candidate_accepted": 4,
+                    }
+                ],
+            }
+            for i in range(6)
+        ]
+        res1 = benchmark.paired_bootstrap_ci(good_fams, n_resamples=1000, seed=99)
+        res2 = benchmark.paired_bootstrap_ci(good_fams, n_resamples=1000, seed=99)
+        self.assertEqual(res1, res2)
+        self.assertEqual(res1["verdict"], "promote_candidate")
+        self.assertTrue(res1["quality_gate_passed"])
+        self.assertTrue(res1["cost_gate_passed"])
+
+        bad_fams = [
+            {
+                "problem_family": f"fam-{i}",
+                "tasks": [
+                    {
+                        "task_id": f"t-{i}",
+                        "baseline_pass_rate": 1.0,
+                        "candidate_pass_rate": 0.5,
+                        "baseline_cost": 1.0,
+                        "candidate_cost": 0.5,
+                        "baseline_accepted": 4,
+                        "candidate_accepted": 2,
+                    }
+                ],
+            }
+            for i in range(6)
+        ]
+        bad_res = benchmark.paired_bootstrap_ci(bad_fams, n_resamples=1000, seed=99)
+        self.assertEqual(bad_res["verdict"], "reject_quality")
+
+        mixed_fams = [
+            {
+                "problem_family": f"fam-{i}",
+                "tasks": [
+                    {
+                        "task_id": f"t-{i}",
+                        "baseline_pass_rate": 0.8,
+                        "candidate_pass_rate": 0.8 + (0.05 if i % 2 == 0 else -0.05),
+                        "baseline_cost": 1.0,
+                        "candidate_cost": 0.95,
+                        "baseline_accepted": 4,
+                        "candidate_accepted": 4,
+                    }
+                ],
+            }
+            for i in range(6)
+        ]
+        mixed_res = benchmark.paired_bootstrap_ci(mixed_fams, n_resamples=1000, seed=99)
+        self.assertEqual(mixed_res["verdict"], "insufficient_evidence")
+
+        sample_bundle = json.loads(
+            (REPO_ROOT / "examples/paired_benchmark_sample.json").read_text(encoding="utf-8")
+        )
+        pilot_rep = benchmark.analyze_benchmark_bundle(sample_bundle, n_resamples=300, seed=42)
+        self.assertEqual(pilot_rep["paired_comparison"]["overall_status"], "pilot_descriptive_only")
+
+    def test_privacy_redaction_in_json_and_markdown(self) -> None:
+        win_path = "C:\\Users\\Alice\\secret\\repo\\file.py"
+        posix_path = "/home/alice/secret/repo/file.py"
+        bundle = {
+            "metadata": {"study_kind": "pilot", "notes": f"Checked {win_path} and {posix_path}"},
+            "runs": [
+                {
+                    "task_id": "t1",
+                    "config_code": "B",
+                    "trial": 1,
+                    "model": "model-alpha",
+                    "usage_records": [self._make_usage("b1", "agent", 500, 0.05)],
+                    "external_eval": {"passed": 0, "failure_reason": f"failed at {win_path} and {posix_path}"},
+                }
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, baseline="B", candidate="C", n_resamples=100, seed=1)
+        json_text = json.dumps(rep)
+        md_text = benchmark.render_benchmark_markdown(rep)
+        for text in (json_text, md_text):
+            self.assertNotIn("Alice", text)
+            self.assertNotIn("/home/alice", text)
+            self.assertIn("<redacted-path>", text)
+
+    def test_cli_benchmark_schedule_analyze_and_error(self) -> None:
+        sample = REPO_ROOT / "examples/paired_benchmark_sample.json"
+        buf_json = io.StringIO()
+        with mock.patch("sys.stdout", buf_json):
+            rc = orchestrator.main(
+                ["benchmark", "analyze", "--bundle", str(sample), "--resamples", "200", "--format", "json"]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf_json.getvalue())
+        self.assertEqual(parsed["paired_comparison"]["overall_status"], "pilot_descriptive_only")
+
+        buf_md = io.StringIO()
+        with mock.patch("sys.stdout", buf_md):
+            rc_md = orchestrator.main(
+                ["benchmark", "analyze", "--bundle", str(sample), "--resamples", "200", "--format", "markdown"]
+            )
+        self.assertEqual(rc_md, 0)
+        self.assertIn("# TRIAD Paired Benchmark Report", buf_md.getvalue())
+
+        with tempfile.TemporaryDirectory() as td:
+            tasks_path = Path(td) / "tasks.json"
+            tasks_path.write_text(
+                json.dumps([{"task_id": "t1", "task_type": "bugfix"}, {"task_id": "t2", "task_type": "bugfix"}]),
+                encoding="utf-8",
+            )
+            buf_sched = io.StringIO()
+            with mock.patch("sys.stdout", buf_sched):
+                rc_sched = orchestrator.main(
+                    ["benchmark", "schedule", "--tasks", str(tasks_path), "--configs", "B,C", "--trials", "2", "--seed", "7"]
+                )
+            self.assertEqual(rc_sched, 0)
+            sched_data = json.loads(buf_sched.getvalue())
+            self.assertEqual(sched_data["total_runs"], 8)
+
+            buf_err = io.StringIO()
+            with mock.patch("sys.stderr", buf_err):
+                rc_err = orchestrator.main(
+                    ["benchmark", "analyze", "--bundle", str(Path(td) / "missing.json")]
+                )
+            self.assertEqual(rc_err, 2)
+
+    def test_p0_p1_dedup_missing_ids_conflicts_and_cumulative_resets(self) -> None:
+        # Missing IDs with role-only records must NOT be deduplicated, and must emit warnings.
+        rec_no_id_1 = {"role": "builder", "provider": "p", "model": "m", "total_tokens": 100, "api_equivalent_cost_usd": 0.01}
+        rec_no_id_2 = {"role": "builder", "provider": "p", "model": "m", "total_tokens": 100, "api_equivalent_cost_usd": 0.01}
+        res_ambig = benchmark.deduplicate_and_account_usage([rec_no_id_1, rec_no_id_2])
+        self.assertEqual(res_ambig["total_tokens"], 200)
+        self.assertEqual(res_ambig["duplicate_records_skipped"], 0)
+        self.assertEqual(res_ambig["ambiguous_identity_records"], 2)
+        self.assertTrue(res_ambig["accounting_warnings"])
+
+        # session_id present without request_id is also ambiguous.
+        res_sess_only = benchmark.deduplicate_and_account_usage([
+            {"run_id": "r1", "session_id": "s1", "role": "builder", "total_tokens": 50, "api_equivalent_cost_usd": 0.01},
+            {"run_id": "r1", "session_id": "s1", "role": "builder", "total_tokens": 50, "api_equivalent_cost_usd": 0.01},
+        ])
+        self.assertEqual(res_sess_only["total_tokens"], 100)
+        self.assertEqual(res_sess_only["ambiguous_identity_records"], 2)
+
+        # Single-entry-per-run record (run_id set, session_id & request_id empty) deduplicates on exact match.
+        res_run_only = benchmark.deduplicate_and_account_usage([
+            {"run_id": "r1", "role": "builder", "total_tokens": 80, "api_equivalent_cost_usd": 0.01},
+            {"run_id": "r1", "role": "builder", "total_tokens": 80, "api_equivalent_cost_usd": 0.01},
+        ])
+        self.assertEqual(res_run_only["total_tokens"], 80)
+        self.assertEqual(res_run_only["duplicate_records_skipped"], 1)
+
+        # Conflicting duplicate records are NOT silently dropped and mark accounting incomplete.
+        res_conflict = benchmark.deduplicate_and_account_usage([
+            {"run_id": "r1", "session_id": "s1", "request_id": "q1", "role": "builder", "total_tokens": 100, "api_equivalent_cost_usd": 0.01},
+            {"run_id": "r1", "session_id": "s1", "request_id": "q1", "role": "builder", "total_tokens": 250, "api_equivalent_cost_usd": 0.02},
+        ])
+        self.assertEqual(res_conflict["duplicate_records_skipped"], 0)
+        self.assertEqual(res_conflict["conflicting_duplicate_records"], 1)
+        self.assertFalse(res_conflict["accounting_complete"])
+
+        # Cumulative records missing both session_id and run_id must NOT merge unrelated streams.
+        res_cum_ambig = benchmark.deduplicate_and_account_usage([
+            {"counter_mode": "cumulative", "role": "builder", "model": "m", "total_tokens": 100, "api_equivalent_cost_usd": 0.01},
+            {"counter_mode": "cumulative", "role": "builder", "model": "m", "total_tokens": 100, "api_equivalent_cost_usd": 0.01},
+        ])
+        self.assertEqual(res_cum_ambig["total_tokens"], 200)
+        self.assertEqual(res_cum_ambig["ambiguous_cumulative_records"], 2)
+        self.assertFalse(res_cum_ambig["accounting_complete"])
+
+        # Multiple cumulative sessions are accumulated independently.
+        res_multi_sess = benchmark.deduplicate_and_account_usage([
+            {"session_id": "sa", "counter_mode": "cumulative", "sequence": 1, "role": "builder", "model": "m", "total_tokens": 40, "api_equivalent_cost_usd": 0.01},
+            {"session_id": "sb", "counter_mode": "cumulative", "sequence": 1, "role": "builder", "model": "m", "total_tokens": 60, "api_equivalent_cost_usd": 0.02},
+        ])
+        self.assertEqual(res_multi_sess["total_tokens"], 100)
+
+        # Cumulative reset with omitted field: 10 -> missing (reset) -> 2 yields 12.
+        res_reset = benchmark.deduplicate_and_account_usage([
+            {"session_id": "sr", "request_id": "s1", "counter_mode": "cumulative", "sequence": 1, "role": "builder", "model": "m", "total_tokens": 10, "api_equivalent_cost_usd": 0.01},
+            {"session_id": "sr", "request_id": "s2", "counter_mode": "cumulative", "sequence": 2, "role": "builder", "model": "m", "counter_reset": True},
+            {"session_id": "sr", "request_id": "s3", "counter_mode": "cumulative", "sequence": 3, "role": "builder", "model": "m", "total_tokens": 2, "api_equivalent_cost_usd": 0.005},
+        ])
+        self.assertEqual(res_reset["total_tokens"], 12)
+        self.assertAlmostEqual(res_reset["api_equivalent_cost_usd"], 0.015, places=6)
+
+        # Negative / invalid counters mark invalid_measurement_records > 0.
+        res_neg = benchmark.deduplicate_and_account_usage([
+            {"run_id": "r1", "session_id": "s1", "request_id": "q1", "role": "builder", "total_tokens": -5, "api_equivalent_cost_usd": 0.01},
+            {"run_id": "r2", "session_id": "s2", "request_id": "q2", "role": "builder", "total_tokens": float("nan"), "api_equivalent_cost_usd": 0.01},
+        ])
+        self.assertEqual(res_neg["invalid_measurement_records"], 2)
+        self.assertFalse(res_neg["has_valid_tokens"])
+
+        # Absent measurements (role-only record) cannot produce 0-token/100% savings.
+        bundle_absent = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {
+                    "task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m",
+                    "usage_records": [self._make_usage("b1", "agent", 1000, 0.10)],
+                    "external_eval": {"passed": 1},
+                },
+                {
+                    "task_id": "t1", "problem_family": "f1", "config_code": "C", "trial": 1, "model": "m",
+                    "usage_records": [
+                        {"run_id": "c1-o", "session_id": "sc1-o", "request_id": "q1", "role": "orchestrator", "model": "m"},
+                        {"run_id": "c1-b", "session_id": "sc1-b", "request_id": "q1", "role": "builder", "model": "m"},
+                    ],
+                    "external_eval": {"passed": 1},
+                },
+            ],
+        }
+        rep_absent = benchmark.analyze_benchmark_bundle(bundle_absent, n_resamples=100, seed=1)
+        self.assertFalse(rep_absent["config_summaries"]["C"]["telemetry_complete"])
+        self.assertIsNone(rep_absent["paired_comparison"]["token_savings_pct"])
+        self.assertEqual(rep_absent["overall_status"], "incomplete_telemetry")
+        self.assertEqual(rep_absent["paired_comparison"]["bootstrap"]["verdict"], "incomplete_telemetry")
+
+    def test_p0_p1_quota_ranges_collision_safety_and_covered_cycles(self) -> None:
+        snaps = [
+            {"snapshot_id": "s-miss", "config_code": "B", "provider": "px", "quota_group": "g", "window_kind": "weekly"},
+            {"snapshot_id": "s-neg", "config_code": "B", "provider": "px", "quota_group": "g", "window_kind": "weekly", "remaining_before_pct": -1.0, "remaining_after_pct": 0.0},
+            {"snapshot_id": "s-over", "config_code": "B", "provider": "px", "quota_group": "g", "window_kind": "weekly", "remaining_before_pct": 105.0, "remaining_after_pct": 90.0},
+            {"snapshot_id": "s-res-bad", "config_code": "B", "provider": "px", "quota_group": "g", "window_kind": "weekly", "remaining_before_pct": 80.0, "remaining_after_pct": 70.0, "resolution_pct": 120.0},
+            # Pipe-collision test: ("x|y", "z") vs ("x", "y|z")
+            {"snapshot_id": "s-col-1", "config_code": "C", "provider": "x|y", "quota_group": "z", "window_kind": "session_5h", "remaining_before_pct": 90.0, "remaining_after_pct": 85.0, "cycle_ids": ["c1"]},
+            {"snapshot_id": "s-col-2", "config_code": "C", "provider": "x", "quota_group": "y|z", "window_kind": "session_5h", "remaining_before_pct": 80.0, "remaining_after_pct": 70.0, "cycle_ids": ["c1"]},
+        ]
+        res = benchmark.evaluate_quota_snapshots(snaps)
+        by_id = {s["snapshot_id"]: s for s in res["snapshots"]}
+        self.assertEqual(by_id["s-miss"]["unmeasured_reason"], "missing_reading")
+        self.assertEqual(by_id["s-neg"]["unmeasured_reason"], "invalid_percentage_range")
+        self.assertEqual(by_id["s-over"]["unmeasured_reason"], "invalid_percentage_range")
+        self.assertEqual(by_id["s-res-bad"]["unmeasured_reason"], "invalid_percentage_range")
+        # Both pipe-colliding buckets remain strictly separate in buckets list AND groups dict.
+        col_buckets = [b for b in res["buckets"] if b["config_code"] == "C"]
+        self.assertEqual(len(col_buckets), 2)
+        self.assertEqual({(b["provider"], b["quota_group"]): b["total_delta_pct"] for b in col_buckets}, {("x|y", "z"): 5.0, ("x", "y|z"): 10.0})
+        self.assertEqual(len(res["groups"]), 3)
+
+        # Non-numeric quota percentage raises ValueError.
+        with self.assertRaises(ValueError):
+            benchmark.evaluate_quota_snapshots([{"provider": "px", "remaining_before_pct": "high", "remaining_after_pct": 50.0}])
+
+        # Covered-cycle denominator check on sample bundle: weekly snapshot has 2.0% / 3 accepted == 0.6667%.
+        sample_bundle = json.loads((REPO_ROOT / "examples/paired_benchmark_sample.json").read_text(encoding="utf-8"))
+        sample_rep = benchmark.analyze_benchmark_bundle(sample_bundle, n_resamples=100, seed=42)
+        weekly_bucket = next(
+            b for b in sample_rep["quota_per_accepted_buckets"]
+            if b["config_code"] == "C" and b["window_kind"] == "weekly"
+        )
+        self.assertEqual(weekly_bucket["covered_cycle_count"], 3)
+        self.assertEqual(weekly_bucket["covered_accepted_runs"], 3)
+        self.assertAlmostEqual(weekly_bucket["delta_pct_per_accepted"], 0.6667, places=4)
+        self.assertEqual(weekly_bucket["per_accepted_status"], "measured")
+
+        # Partial/unmapped cycle coverage suppresses delta_pct_per_accepted.
+        cov_bundle = {
+            "runs": [
+                {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "cycle_id": "cb1", "model": "m", "usage_records": [self._make_usage("b1", "agent", 100, 0.01)], "external_eval": {"passed": 1}},
+                {"task_id": "t1", "problem_family": "f1", "config_code": "C", "trial": 1, "cycle_id": "cc1", "model": "m", "usage_records": [self._make_usage("c1o", "orchestrator", 40, 0.01), self._make_usage("c1b", "builder", 40, 0.01)], "external_eval": {"passed": 1}},
+            ],
+            "quota_snapshots": [
+                {"snapshot_id": "unm-1", "config_code": "C", "provider": "p", "quota_group": "g", "window_kind": "weekly", "remaining_before_pct": 80.0, "remaining_after_pct": 75.0, "cycle_ids": ["cc1", "missing-cycle"]},
+                {"snapshot_id": "nocid-1", "config_code": "B", "provider": "p", "quota_group": "g", "window_kind": "weekly", "remaining_before_pct": 80.0, "remaining_after_pct": 75.0, "cycle_ids": []},
+            ],
+        }
+        cov_rep = benchmark.analyze_benchmark_bundle(cov_bundle, n_resamples=100, seed=1)
+        for b in cov_rep["quota_per_accepted_buckets"]:
+            self.assertIsNone(b["delta_pct_per_accepted"])
+            self.assertEqual(b["per_accepted_status"], "unmeasured_coverage")
+
+    def test_p0_required_roles_union_and_strict_external_eval(self) -> None:
+        for triad_cfg in ("C", "D", "D_fixed", "D_adaptive"):
+            bundle = {
+                "metadata": {"study_kind": "main"},
+                "runs": [
+                    {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m", "usage_records": [self._make_usage("b1", "agent", 500, 0.05)], "external_eval": {"passed": 1}},
+                    {
+                        "task_id": "t1", "problem_family": "f1", "config_code": triad_cfg, "trial": 1, "model": "m",
+                        "required_roles": ["builder"],  # Attempt to weaken config minimum!
+                        "usage_records": [self._make_usage(f"{triad_cfg}-b", "builder", 300, 0.03)],
+                        "external_eval": {"passed": 1},
+                    },
+                ],
+            }
+            rep = benchmark.analyze_benchmark_bundle(bundle, baseline="B", candidate=triad_cfg, n_resamples=100, seed=1)
+            self.assertFalse(rep["config_summaries"][triad_cfg]["telemetry_complete"])
+            self.assertIn("orchestrator", rep["config_summaries"][triad_cfg]["missing_roles_summary"][0]["missing_roles"])
+            self.assertEqual(rep["overall_status"], "incomplete_telemetry")
+
+        # Strict external_eval validation rejects string "0"/"false", float, 2, and non-bool safety flags.
+        for bad_passed in ("0", "false", "1", 2, -1, 1.0, None):
+            with self.assertRaises(ValueError):
+                benchmark.analyze_benchmark_bundle({
+                    "runs": [{"task_id": "t1", "config_code": "B", "trial": 1, "usage_records": [], "external_eval": {"passed": bad_passed}}]
+                })
+        with self.assertRaises(ValueError):
+            benchmark.analyze_benchmark_bundle({
+                "runs": [{"task_id": "t1", "config_code": "B", "trial": 1, "usage_records": [], "external_eval": {"passed": 1, "protected_file_violation": "false"}}]
+            })
+        with self.assertRaises(ValueError):
+            benchmark.analyze_benchmark_bundle({
+                "runs": [{"task_id": "t1", "config_code": "B", "trial": 1, "autonomous": "true", "usage_records": [], "external_eval": {"passed": 1}}]
+            })
+
+    def test_p0_pairing_uniqueness_and_hold_precedence(self) -> None:
+        # Unmatched trials (trial 1 vs trial 2) -> incomplete_pairing hold on ALL decision fields.
+        unmatched_bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m", "usage_records": [self._make_usage("b1", "agent", 500, 0.05)], "external_eval": {"passed": 1}},
+                {"task_id": "t1", "problem_family": "f1", "config_code": "C", "trial": 2, "model": "m", "usage_records": [self._make_usage("c1o", "orchestrator", 100, 0.01), self._make_usage("c1b", "builder", 100, 0.01)], "external_eval": {"passed": 1}},
+            ],
+        }
+        rep_unm = benchmark.analyze_benchmark_bundle(unmatched_bundle, n_resamples=100, seed=1)
+        comp = rep_unm["paired_comparison"]
+        self.assertFalse(comp["pairing_complete"])
+        self.assertEqual(comp["matched_trials_count"], 0)
+        self.assertEqual(comp["unmatched_baseline_runs"], 1)
+        self.assertEqual(comp["unmatched_candidate_runs"], 1)
+        self.assertIsNone(comp["token_savings_pct"])
+        self.assertEqual(comp["token_savings_reason"], "incomplete_pairing")
+        self.assertEqual(rep_unm["overall_status"], "incomplete_pairing")
+        self.assertEqual(comp["bootstrap"]["verdict"], "incomplete_pairing")
+
+        # Disjoint tasks also trigger incomplete_pairing.
+        disjoint_bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m", "usage_records": [self._make_usage("b1", "agent", 500, 0.05)], "external_eval": {"passed": 1}},
+                {"task_id": "t2", "problem_family": "f2", "config_code": "C", "trial": 1, "model": "m", "usage_records": [self._make_usage("c1o", "orchestrator", 100, 0.01), self._make_usage("c1b", "builder", 100, 0.01)], "external_eval": {"passed": 1}},
+            ],
+        }
+        self.assertEqual(benchmark.analyze_benchmark_bundle(disjoint_bundle, n_resamples=100, seed=1)["overall_status"], "incomplete_pairing")
+
+        # Duplicate (problem_family, task_id, trial, config_code) raises ValueError.
+        with self.assertRaises(ValueError):
+            benchmark.analyze_benchmark_bundle({
+                "runs": [
+                    {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "usage_records": [], "external_eval": {"passed": 1}},
+                    {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "usage_records": [], "external_eval": {"passed": 1}},
+                ]
+            })
+
+        # Pilot study NEVER emits promote_candidate anywhere (including bootstrap.verdict).
+        pilot_promote_bundle = {
+            "metadata": {"study_kind": "pilot"},
+            "runs": [
+                r
+                for fam_idx in range(4)
+                for r in (
+                    {"task_id": f"t-{fam_idx}", "problem_family": f"f-{fam_idx}", "config_code": "B", "trial": 1, "model": "m", "usage_records": [self._make_usage(f"b-{fam_idx}", "agent", 1000, 1.0)], "external_eval": {"passed": 1}},
+                    {"task_id": f"t-{fam_idx}", "problem_family": f"f-{fam_idx}", "config_code": "C", "trial": 1, "model": "m", "usage_records": [self._make_usage(f"co-{fam_idx}", "orchestrator", 100, 0.1), self._make_usage(f"cb-{fam_idx}", "builder", 200, 0.2)], "external_eval": {"passed": 1}},
+                )
+            ],
+        }
+        pilot_rep = benchmark.analyze_benchmark_bundle(pilot_promote_bundle, n_resamples=300, seed=5)
+        self.assertEqual(pilot_rep["overall_status"], "pilot_descriptive_only")
+        self.assertEqual(pilot_rep["paired_comparison"]["bootstrap"]["verdict"], "pilot_descriptive_only")
+        self.assertNotIn("promote_candidate", json.dumps(pilot_rep))
+        self.assertNotIn("promote_candidate", benchmark.render_benchmark_markdown(pilot_rep))
+
+        # Precedence: incomplete_telemetry beats incomplete_pairing and pilot_descriptive_only.
+        prec_bundle = {
+            "metadata": {"study_kind": "pilot"},
+            "runs": [
+                {"task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m", "usage_records": [self._make_usage("b1", "agent", 500, 0.05)], "external_eval": {"passed": 1}},
+                {"task_id": "t2", "problem_family": "f2", "config_code": "C", "trial": 1, "model": "m", "usage_records": [self._make_usage("c1b", "builder", 100, 0.01)], "external_eval": {"passed": 1}},
+            ],
+        }
+        prec_rep = benchmark.analyze_benchmark_bundle(prec_bundle, n_resamples=100, seed=1)
+        self.assertEqual(prec_rep["overall_status"], "incomplete_telemetry")
+        self.assertEqual(prec_rep["paired_comparison"]["bootstrap"]["verdict"], "incomplete_telemetry")
+
+    def test_p1_bootstrap_boundary_single_family_undefined_and_partial_invoice(self) -> None:
+        # Floating-point boundary: 0.09 / 0.10 == 0.8999999999999999 must NOT promote at max_cost_ratio=0.90.
+        boundary_fams = [
+            {
+                "problem_family": f"f-{i}",
+                "tasks": [
+                    {
+                        "task_id": f"t-{i}",
+                        "baseline_pass_rate": 0.5,
+                        "candidate_pass_rate": 1.0,
+                        "baseline_cost": 0.10,
+                        "candidate_cost": 0.09,
+                        "baseline_accepted": 1,
+                        "candidate_accepted": 1,
+                    }
+                ],
+            }
+            for i in range(4)
+        ]
+        res_b = benchmark.paired_bootstrap_ci(boundary_fams, n_resamples=300, seed=7, max_cost_ratio=0.90)
+        self.assertFalse(res_b["cost_gate_passed"])
+        self.assertNotEqual(res_b["verdict"], "promote_candidate")
+
+        # Single family -> insufficient_families (never promote_candidate).
+        single_fam = [boundary_fams[0]]
+        res_sf = benchmark.paired_bootstrap_ci(single_fam, n_resamples=200, seed=7, max_cost_ratio=1.5)
+        self.assertEqual(res_sf["verdict"], "insufficient_families")
+        self.assertFalse(res_sf["quality_gate_passed"])
+
+        # Undefined cost ratio (some zero accepted runs).
+        undef_fams = [
+            {
+                "problem_family": "f-0",
+                "tasks": [{"task_id": "t-0", "baseline_pass_rate": 0.0, "candidate_pass_rate": 1.0, "baseline_cost": 0.1, "candidate_cost": 0.05, "baseline_accepted": 0, "candidate_accepted": 1}],
+            },
+            {
+                "problem_family": "f-1",
+                "tasks": [{"task_id": "t-1", "baseline_pass_rate": 0.5, "candidate_pass_rate": 1.0, "baseline_cost": 0.1, "candidate_cost": 0.05, "baseline_accepted": 1, "candidate_accepted": 1}],
+            },
+        ]
+        res_undef = benchmark.paired_bootstrap_ci(undef_fams, n_resamples=500, seed=3)
+        self.assertEqual(res_undef["verdict"], "undefined_cost_ratio")
+        self.assertGreater(res_undef["undefined_cost_ratio_fraction"], 0.0)
+
+        # Partial actual_billed_usd coverage suppresses actual_billed_per_accepted_usd.
+        inv_bundle = {
+            "metadata": {"study_kind": "pilot"},
+            "runs": [
+                {
+                    "task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m",
+                    "usage_records": [{**self._make_usage("b1", "agent", 100, 0.10), "actual_billed_usd": 0.08}],
+                    "external_eval": {"passed": 1},
+                },
+                {
+                    "task_id": "t2", "problem_family": "f2", "config_code": "B", "trial": 1, "model": "m",
+                    "usage_records": [self._make_usage("b2", "agent", 100, 0.10)],  # No actual_billed_usd!
+                    "external_eval": {"passed": 1},
+                },
+            ],
+        }
+        inv_rep = benchmark.analyze_benchmark_bundle(inv_bundle, n_resamples=100, seed=1)
+        b_sum = inv_rep["config_summaries"]["B"]
+        self.assertEqual(b_sum["actual_billed_reported_runs"], 1)
+        self.assertAlmostEqual(b_sum["actual_billed_coverage"], 0.5, places=4)
+        self.assertEqual(b_sum["actual_billed_status"], "partial_coverage")
+        self.assertIsNone(b_sum["actual_billed_per_accepted_usd"])
+
+    def test_p0_privacy_redaction_apostrophes_unicode_single_and_nested(self) -> None:
+        win_ap = "C:\\Users\\O'Neil\\secret\\file.py"
+        posix_ap = "/home/O'Neil/secret/file.py"
+        posix_uni = "/data/\u738b/secret/file.py"
+        posix_single = "/confidential"
+        bundle = {
+            "metadata": {
+                "study_kind": "pilot",
+                "notes": f"Checked {win_ap}, {posix_ap}, {posix_uni}, and {posix_single} (ratio 3/3 B/C N/A)",
+                "nested": {win_ap: posix_uni},
+            },
+            "runs": [
+                {
+                    "task_id": "t1", "problem_family": "f1", "config_code": "B", "trial": 1, "model": "m",
+                    "usage_records": [self._make_usage("b1", "agent", 500, 0.05)],
+                    "external_eval": {
+                        "passed": 0,
+                        "failure_reason": f"boom {win_ap} | {posix_ap} | {posix_uni} | {posix_single}",
+                    },
+                },
+            ],
+            "quota_snapshots": [
+                {
+                    "snapshot_id": "qs1", "config_code": "B", "provider": f"prov: {posix_single}",
+                    "quota_group": "g", "window_kind": "weekly",
+                    "remaining_before_pct": 50.0, "remaining_after_pct": 40.0,
+                }
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, n_resamples=100, seed=1)
+        json_text = json.dumps(rep, ensure_ascii=False)
+        md_text = benchmark.render_benchmark_markdown(rep)
+        for label, text in (("json", json_text), ("markdown", md_text)):
+            for leaked in ("O'Neil", "\u738b", "/confidential", "secret\\file.py", "secret/file.py"):
+                self.assertNotIn(leaked, text, f"Leaked {leaked!r} in {label}")
+            self.assertIn("<redacted-path>", text, f"Missing placeholder in {label}")
+        # Ensure ratios and URLs remain uncorrupted.
+        self.assertIn("3/3 B/C N/A", json_text)
+        from core import eval_report
+        self.assertEqual(eval_report._sanitize_report_str("ratio 3/3 B/C N/A https://example.com/a/b"), "ratio 3/3 B/C N/A https://example.com/a/b")
+        # failure_reasons exposed and sanitized per config.
+        self.assertTrue(rep["config_summaries"]["B"]["failure_reasons"])
+
+    def test_p1_schedule_per_task_rotation_and_cli_validation_errors(self) -> None:
+        tasks = [
+            {"task_id": "t1", "problem_family": "f1", "task_type": "bugfix"},
+            {"task_id": "t2", "problem_family": "f2", "task_type": "bugfix"},
+        ]
+        sched = benchmark.generate_paired_schedule(tasks, configs=("B", "C"), trials=4, seed=42)
+        self.assertEqual(sched["order_balance"], {"B": 4, "C": 4})
+        for tid in ("t1", "t2"):
+            firsts = [
+                row["config_code"]
+                for row in sched["schedule"]
+                if row["task_id"] == tid and row["order_index"] == 0
+            ]
+            self.assertEqual(len(set(firsts)), 2, f"Task {tid} ran same config first on all trials: {firsts}")
+
+        sample = REPO_ROOT / "examples/paired_benchmark_sample.json"
+        # Unknown config -> rc 2
+        buf_err = io.StringIO()
+        with mock.patch("sys.stderr", buf_err):
+            rc = orchestrator.main(["benchmark", "analyze", "--bundle", str(sample), "--baseline", "X", "--candidate", "C"])
+        self.assertEqual(rc, 2)
+
+        # baseline == candidate -> rc 2
+        buf_err = io.StringIO()
+        with mock.patch("sys.stderr", buf_err):
+            rc = orchestrator.main(["benchmark", "analyze", "--bundle", str(sample), "--baseline", "B", "--candidate", "B"])
+        self.assertEqual(rc, 2)
+
+        # Invalid --resamples 0 -> rc 2
+        buf_err = io.StringIO()
+        with mock.patch("sys.stderr", buf_err):
+            rc = orchestrator.main(["benchmark", "analyze", "--bundle", str(sample), "--resamples", "0"])
+        self.assertEqual(rc, 2)
+
+        # CLI --out success and simulated PermissionError -> rc 2
+        with tempfile.TemporaryDirectory() as td:
+            out_ok = Path(td) / "report.json"
+            buf_out = io.StringIO()
+            with mock.patch("sys.stdout", buf_out):
+                rc_ok = orchestrator.main(
+                    ["benchmark", "analyze", "--bundle", str(sample), "--resamples", "100", "--out", str(out_ok)]
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(out_ok.is_file())
+            self.assertEqual(json.loads(out_ok.read_text(encoding="utf-8"))["overall_status"], "pilot_descriptive_only")
+
+            out_fail = Path(td) / "blocked.json"
+            buf_err = io.StringIO()
+            with mock.patch("pathlib.Path.write_text", side_effect=PermissionError("denied")), mock.patch("sys.stderr", buf_err):
+                rc_fail = orchestrator.main(
+                    ["benchmark", "analyze", "--bundle", str(sample), "--resamples", "100", "--out", str(out_fail)]
+                )
+            self.assertEqual(rc_fail, 2)
+
+    def test_pass3_delimiter_paths_and_quota_provider_key_sanitization(self) -> None:
+        from core import eval_report
+
+        self.assertEqual(
+            eval_report._sanitize_report_str("error:/data/\u738b/secret/file.py"),
+            "error:<redacted-path>",
+        )
+        self.assertEqual(
+            eval_report._sanitize_report_str("error|/confidential"),
+            "error|<redacted-path>",
+        )
+        # Ensure ratios and URLs remain uncorrupted.
+        self.assertEqual(
+            eval_report._sanitize_report_str("3/3 7/9 B/C N/A https://example.com/a/b"),
+            "3/3 7/9 B/C N/A https://example.com/a/b",
+        )
+
+        bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {
+                    "config_code": "B",
+                    "task_id": "t1",
+                    "problem_family": "f1",
+                    "trial": 1,
+                    "cycle_id": "c_b1",
+                    "model": "m1",
+                    "usage_records": [{"role": "agent", "total_tokens": 100, "api_equivalent_cost_usd": 0.01}],
+                    "external_eval": {
+                        "passed": False,
+                        "failure_reason": "error:/data/\u738b/secret/file.py | error|/confidential",
+                    },
+                },
+                {
+                    "config_code": "C",
+                    "task_id": "t1",
+                    "problem_family": "f1",
+                    "trial": 1,
+                    "cycle_id": "c_c1",
+                    "model": "m1",
+                    "usage_records": [
+                        {"role": "orchestrator", "total_tokens": 50, "api_equivalent_cost_usd": 0.005},
+                        {"role": "builder", "total_tokens": 50, "api_equivalent_cost_usd": 0.005},
+                    ],
+                    "external_eval": {"passed": True},
+                },
+            ],
+            "quota_snapshots": [
+                {
+                    "snapshot_id": "q1",
+                    "config_code": "B",
+                    "provider": "/confidential",
+                    "quota_group": "g",
+                    "window_kind": "weekly",
+                    "remaining_before_pct": 100.0,
+                    "remaining_after_pct": 95.0,
+                    "cycle_ids": ["c_b1"],
+                },
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, n_resamples=100, seed=1)
+        json_text = json.dumps(rep, ensure_ascii=False)
+        md_text = benchmark.render_benchmark_markdown(rep)
+        for label, text in (("json", json_text), ("markdown", md_text)):
+            for leaked in ("/data/", "\u738b", "secret/file.py", "/confidential"):
+                self.assertNotIn(leaked, text, f"Leaked {leaked!r} in {label}")
+            self.assertIn("<redacted-path>", text, f"Missing placeholder in {label}")
+        self.assertIn("B|<redacted-path>|g|weekly", rep["quota"]["groups"])
+        self.assertIn("B|<redacted-path>|g|weekly", rep["quota_per_accepted"])
+
+    def test_pass3_mixed_measured_unmeasured_tokens_incomplete_telemetry(self) -> None:
+        bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {
+                    "config_code": "B",
+                    "task_id": "t1",
+                    "problem_family": "f1",
+                    "trial": 1,
+                    "model": "m1",
+                    "usage_records": [
+                        {"role": "agent", "total_tokens": 100, "api_equivalent_cost_usd": 0.01},
+                    ],
+                    "external_eval": {"passed": True},
+                },
+                {
+                    "config_code": "C",
+                    "task_id": "t1",
+                    "problem_family": "f1",
+                    "trial": 1,
+                    "model": "m1",
+                    "usage_records": [
+                        {"role": "builder", "total_tokens": 0, "api_equivalent_cost_usd": 0.01},
+                        {"role": "orchestrator", "total_tokens": 0, "api_equivalent_cost_usd": 0.01},
+                        {"role": "builder", "api_equivalent_cost_usd": 0.1},
+                    ],
+                    "external_eval": {"passed": True},
+                },
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, n_resamples=100, seed=1)
+        self.assertFalse(rep["config_summaries"]["C"]["telemetry_complete"])
+        self.assertIsNone(rep["paired_comparison"]["token_savings_pct"])
+        self.assertEqual(rep["overall_status"], "incomplete_telemetry")
+        self.assertEqual(rep["paired_comparison"]["bootstrap"]["verdict"], "incomplete_telemetry")
+
+    def test_pass3_partial_within_run_actual_billed_coverage(self) -> None:
+        bundle = {
+            "metadata": {"study_kind": "main"},
+            "runs": [
+                {
+                    "config_code": "B",
+                    "task_id": "t1",
+                    "problem_family": "f1",
+                    "trial": 1,
+                    "model": "m1",
+                    "usage_records": [
+                        {"role": "agent", "total_tokens": 100, "api_equivalent_cost_usd": 0.05, "actual_billed_usd": 0.07},
+                        {"role": "agent", "total_tokens": 100, "api_equivalent_cost_usd": 0.05},
+                    ],
+                    "external_eval": {"passed": True},
+                },
+                {
+                    "config_code": "C",
+                    "task_id": "t1",
+                    "problem_family": "f1",
+                    "trial": 1,
+                    "model": "m1",
+                    "usage_records": [
+                        {"role": "orchestrator", "total_tokens": 50, "api_equivalent_cost_usd": 0.02, "actual_billed_usd": 0.02},
+                        {"role": "builder", "total_tokens": 50, "api_equivalent_cost_usd": 0.02, "actual_billed_usd": 0.02},
+                    ],
+                    "external_eval": {"passed": True},
+                },
+            ],
+        }
+        rep = benchmark.analyze_benchmark_bundle(bundle, n_resamples=100, seed=1)
+        b_cfg = rep["config_summaries"]["B"]
+        c_cfg = rep["config_summaries"]["C"]
+        self.assertEqual(b_cfg["actual_billed_reported_runs"], 0)
+        self.assertEqual(b_cfg["actual_billed_coverage"], 0.0)
+        self.assertEqual(b_cfg["actual_billed_status"], "partial_coverage")
+        self.assertIsNone(b_cfg["actual_billed_per_accepted_usd"])
+        self.assertEqual(c_cfg["actual_billed_reported_runs"], 1)
+        self.assertEqual(c_cfg["actual_billed_coverage"], 1.0)
+        self.assertEqual(c_cfg["actual_billed_status"], "ok")
+        self.assertEqual(c_cfg["actual_billed_per_accepted_usd"], 0.04)
 
 
 class TestRepoHygiene(unittest.TestCase):
