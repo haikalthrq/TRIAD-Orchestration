@@ -175,6 +175,16 @@ DEFAULT_DIRECTED_BUILDER_TIMEOUT_SEC = 900
 DEFAULT_DIRECTED_MAX_SANITY_CHECKS = 1
 DEFAULT_DIRECTED_MAX_RETRIES = 1
 
+MEASUREMENT_KINDS = ("measured", "estimated", "inferred", "unknown")
+RETRY_REASONS = (
+    "impl_revision",
+    "user_scope_change",
+    "network_error",
+    "tool_error",
+    "quota_limit",
+    "unknown",
+)
+
 DEFAULT_ENGINE_MODELS = {
     "claude": "claude-opus-5-6",
     "codex": "gpt-6.3-astra",
@@ -844,6 +854,11 @@ def build_agy_readonly_settings(pass_kind: str, *, no_shell: bool = False) -> di
         deny.append("command(*)")
         return {"permissions": {"deny": deny}}
     return {"permissions": {"allow": ["command(*)"], "deny": deny}}
+
+
+def build_agy_builder_settings() -> dict[str, Any]:
+    """Build ephemeral Antigravity CLI permission overrides allowing shell commands for headless Builder runs."""
+    return {"permissions": {"allow": ["command(*)"]}}
 
 
 @dataclasses.dataclass
@@ -1586,6 +1601,7 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
     init_info: dict[str, Any] = {}
     result_info: dict[str, Any] = {}
     usage_info: dict[str, Any] = {}
+    session_id: str | None = None
     tool_calls = 0
     save_calls = 0
 
@@ -1599,12 +1615,16 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
             continue
         t = obj.get("type")
         if t == "system" and obj.get("subtype") == "init":
+            raw_sid = str(obj.get("session_id") or "").strip()
+            if raw_sid:
+                session_id = raw_sid
             init_info = {
                 "model": obj.get("model"),
                 "tools": len(obj.get("tools", [])),
                 "slash_commands": len(obj.get("slash_commands", [])),
                 "skills": len(obj.get("skills", [])),
                 "mcp_servers": len(obj.get("mcp_servers", [])),
+                **({"session_id": raw_sid} if raw_sid else {}),
             }
         elif t == "assistant":
             for block in obj.get("message", {}).get("content", []):
@@ -1613,6 +1633,9 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
                     if "save" in str(block.get("name", "")).lower():
                         save_calls += 1
         elif t == "result":
+            raw_sid = str(obj.get("session_id") or "").strip()
+            if raw_sid:
+                session_id = raw_sid
             raw_usage = obj.get("usage")
             if isinstance(raw_usage, dict):
                 usage_info = dict(raw_usage)
@@ -1622,6 +1645,7 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
                 "turns": obj.get("num_turns"),
                 "cost_usd": obj.get("total_cost_usd"),
                 "result": obj.get("result", ""),
+                **({"session_id": raw_sid} if raw_sid else {}),
             }
 
     tokens_total: int | None = None
@@ -1642,7 +1666,7 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
             if parts:
                 tokens_total = sum(parts)
 
-    return {
+    out: dict[str, Any] = {
         "init": init_info,
         "result": result_info,
         "tool_calls": tool_calls,
@@ -1650,6 +1674,9 @@ def parse_claude_stream(raw: bytes) -> dict[str, Any]:
         "tokens": tokens_total,
         "usage": usage_info,
     }
+    if session_id:
+        out["session_id"] = session_id
+    return out
 
 
 QUOTA_ERROR_PATTERNS = (
@@ -1663,6 +1690,19 @@ CONTENT_FILTER_ERROR_PATTERNS = (
     re.compile(r"flagged\s+for\s+possible\s+cybersecurity\s+risk", re.IGNORECASE),
     re.compile(r"\b(?:content[\s_-]?filter|policy[\s_-]?violation)\b", re.IGNORECASE),
     re.compile(r"violates?\s+(?:our\s+)?(?:usage|safety|content)\s+polic", re.IGNORECASE),
+)
+
+NETWORK_ERROR_PATTERNS = (
+    re.compile(r"\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b"),
+    re.compile(
+        r"\b(?:connection\s+reset|connection\s+refused|"
+        r"temporary\s+failure\s+in\s+name\s+resolution|"
+        r"network\s+is\s+unreachable|failed\s+to\s+connect|"
+        r"(?:tls|ssl)\s+handshake\s+(?:failed|error|timeout|timed\s+out)|"
+        r"502\s+bad\s+gateway|503\s+service\s+unavailable|"
+        r"504\s+gateway\s+timeout|upstream\s+connect\s+error)\b",
+        re.IGNORECASE,
+    ),
 )
 
 RETRY_HINT_PATTERN = re.compile(
@@ -1706,6 +1746,25 @@ def detect_content_filter_error(raw: bytes | str) -> dict[str, Any]:
     return {}
 
 
+def detect_network_error(raw: bytes | str) -> dict[str, Any]:
+    """Detect transient network/transport failures separately from quota, content-filter, and tool errors."""
+    txt = decode_cli_log(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+    tail = txt[-12000:] if len(txt) > 12000 else txt
+    for pat in NETWORK_ERROR_PATTERNS:
+        m = pat.search(tail)
+        if m:
+            out: dict[str, Any] = {"error_kind": "network_error"}
+            window = tail[max(0, m.start() - 120) : min(len(tail), m.end() + 240)]
+            hm = RETRY_HINT_PATTERN.search(window) or RETRY_HINT_PATTERN.search(tail)
+            out["retry_hint"] = (
+                hm.group(0).strip()
+                if hm
+                else "transient network/transport failure; verify connectivity before retrying"
+            )
+            return out
+    return {}
+
+
 def parse_codex_log(
     raw: bytes,
     out_md_path: pathlib.Path | None = None,
@@ -1725,23 +1784,28 @@ def parse_codex_log(
         if chunk:
             blocks.append(chunk)
 
-    err_info = detect_quota_error(txt) or detect_content_filter_error(txt)
-    is_error = bool(run_failed or err_info)
     has_live_codex_activity = (tokens_int is not None) or bool(blocks)
-
-    if is_error:
-        # Never reuse an existing/stale out_md file as a valid verdict when the run failed or hit quota/filter.
-        final_text = ""
-    elif (
+    if (
         stop_hooks == 0
         and has_live_codex_activity
         and out_md_path
         and out_md_path.exists()
         and out_md_path.stat().st_size > 0
     ):
-        final_text = out_md_path.read_text(encoding="utf-8", errors="ignore").strip()
+        candidate_final_text = out_md_path.read_text(encoding="utf-8", errors="ignore").strip()
     else:
-        final_text = max(blocks, key=len) if blocks else ""
+        candidate_final_text = max(blocks, key=len) if blocks else ""
+
+    err_info = detect_quota_error(txt) or detect_content_filter_error(txt)
+    if not err_info and (run_failed or not candidate_final_text.strip()):
+        err_info = detect_network_error(txt)
+    is_error = bool(run_failed or err_info)
+
+    if is_error:
+        # Never reuse an existing/stale out_md file as a valid verdict when the run failed or hit quota/filter.
+        final_text = ""
+    else:
+        final_text = candidate_final_text
 
     return {
         "tokens": tokens_int,
@@ -1801,7 +1865,8 @@ def parse_agy_stream(raw: bytes) -> dict[str, Any]:
                 "result": res.get("response", ""),
             }
 
-    return {
+    conv_id = str(result_info.get("conversation_id") or "").strip()
+    out: dict[str, Any] = {
         "init": init_info,
         "result": result_info,
         "tool_calls": tool_calls,
@@ -1809,6 +1874,9 @@ def parse_agy_stream(raw: bytes) -> dict[str, Any]:
         "tokens": usage.get("total_tokens"),
         "usage": usage,
     }
+    if conv_id:
+        out["conversation_id"] = conv_id
+    return out
 
 
 def _normalize_omp_tools(
@@ -1933,7 +2001,8 @@ def parse_omp_stream(raw: bytes) -> dict[str, Any]:
         "cache_write_tokens": total_cache_write,
         "total_tokens": total_tokens,
     }
-    return {
+    sess_id = str(init_info.get("session_id") or "").strip()
+    out: dict[str, Any] = {
         "init": init_info,
         "result": {
             "stop_reason": stop_reason,
@@ -1948,6 +2017,9 @@ def parse_omp_stream(raw: bytes) -> dict[str, Any]:
         "tokens": total_tokens if saw_usage else None,
         "usage": usage_summary if saw_usage else {},
     }
+    if sess_id:
+        out["session_id"] = sess_id
+    return out
 
 
 def _resolve_windows_native_codex(npm_dir: pathlib.Path) -> pathlib.Path | None:
@@ -2782,6 +2854,38 @@ def _extract_cycle_telemetry_fields(
         fields["billing_mode"] = billing_mode
     if escalated_from:
         fields["escalated_from"] = escalated_from
+
+    telemetry_source = str(getattr(args, "telemetry_source", "") or "").strip()
+    measurement_kind = str(getattr(args, "measurement_kind", "") or "").strip().lower()
+    external_observer_id = str(getattr(args, "external_observer_id", "") or "").strip()
+    retry_reason = str(getattr(args, "retry_reason", "") or "").strip().lower()
+    resume_from_cycle_id = str(getattr(args, "resume_from_cycle_id", "") or "").strip()
+    paused_at = str(getattr(args, "paused_at", "") or "").strip()
+    resumed_at = str(getattr(args, "resumed_at", "") or "").strip()
+
+    if measurement_kind and measurement_kind not in MEASUREMENT_KINDS:
+        raise ValueError(
+            f"Invalid measurement_kind {measurement_kind!r}: expected one of {MEASUREMENT_KINDS}"
+        )
+    if retry_reason and retry_reason not in RETRY_REASONS:
+        raise ValueError(
+            f"Invalid retry_reason {retry_reason!r}: expected one of {RETRY_REASONS}"
+        )
+
+    if telemetry_source:
+        fields["telemetry_source"] = telemetry_source
+    if measurement_kind:
+        fields["measurement_kind"] = measurement_kind
+    if external_observer_id:
+        fields["external_observer_id"] = external_observer_id
+    if retry_reason:
+        fields["retry_reason"] = retry_reason
+    if resume_from_cycle_id:
+        fields["resume_from_cycle_id"] = resume_from_cycle_id
+    if paused_at:
+        fields["paused_at"] = paused_at
+    if resumed_at:
+        fields["resumed_at"] = resumed_at
     return fields
 
 
@@ -2832,6 +2936,177 @@ def inspect_reviewer_ledger_budget(
         "reviewer_tokens": reviewer_tokens,
         "total_reviewer_runs": total_reviewer_runs,
     }
+
+
+def inspect_cycle_loop_signals(
+    ledger_path: pathlib.Path | None,
+    cycle_id: str | None = None,
+    role_key: str | None = None,
+    threshold: int = 2,
+) -> dict[str, Any]:
+    """Detect trailing consecutive failed/blocked runs sharing the same non-empty error_kind.
+
+    Advisory-only and strictly read-only: ignores `cycle_outcome` records and never aborts valid runs.
+    """
+    base: dict[str, Any] = {
+        "loop_detected": False,
+        "consecutive_same_error": 0,
+        "repeated_error_kind": None,
+        "advisory": None,
+    }
+    if not ledger_path:
+        return base
+    target_cid = str(cycle_id or "").strip()
+    if not target_cid:
+        return base
+    lp = pathlib.Path(ledger_path)
+    target_role = str(role_key or "").strip()
+    min_streak = max(1, int(threshold))
+
+    try:
+        if not lp.exists():
+            return base
+        raw_text = lp.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        return {**base, "inspect_error": str(exc)}
+
+    matching: list[dict[str, Any]] = []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("record_type") or "run").strip().lower() == "cycle_outcome":
+            continue
+        if str(rec.get("cycle_id") or "").strip() != target_cid:
+            continue
+        if target_role and str(rec.get("role") or "").strip() != target_role:
+            continue
+        matching.append(rec)
+
+    if not matching:
+        return base
+
+    streak = 0
+    repeated_kind: str | None = None
+    for rec in reversed(matching):
+        status = str(rec.get("status") or "").strip().lower()
+        err_kind = str(rec.get("error_kind") or "").strip().lower()
+        rc_nonzero = False
+        rc_val = rec.get("rc")
+        if rc_val is not None and not isinstance(rc_val, bool):
+            try:
+                rc_nonzero = int(rc_val) != 0
+            except (TypeError, ValueError):
+                rc_nonzero = False
+        is_fail_or_blocked = (
+            status == "failed"
+            or status.startswith("blocked_")
+            or status == "timed_out"
+            or bool(rec.get("is_error", False))
+            or rc_nonzero
+        )
+        if not is_fail_or_blocked or not err_kind:
+            break
+        if repeated_kind is None:
+            repeated_kind = err_kind
+            streak = 1
+        elif err_kind == repeated_kind:
+            streak += 1
+        else:
+            break
+
+    if repeated_kind and streak >= min_streak:
+        scope_lbl = f"cycle '{target_cid}'" if target_cid else "ledger"
+        if target_role:
+            scope_lbl = f"{scope_lbl} ({target_role})"
+        return {
+            "loop_detected": True,
+            "consecutive_same_error": streak,
+            "repeated_error_kind": repeated_kind,
+            "advisory": (
+                f"LOOP_ADVISORY: {streak} consecutive runs in {scope_lbl} failed/blocked "
+                f"with error_kind='{repeated_kind}'. Pause and inspect root cause before retrying."
+            ),
+        }
+    return {
+        "loop_detected": False,
+        "consecutive_same_error": streak,
+        "repeated_error_kind": repeated_kind,
+        "advisory": None,
+    }
+
+
+def evaluate_policy_shadow(
+    *,
+    role: str,
+    pass_kind: str | None = None,
+    workflow: dict[str, Any] | None = None,
+    guidance_mode: str | None = None,
+    effort_decision: dict[str, Any] | None = None,
+    loop_signal: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate deterministic log-only shadow policy rules (0 LLM calls, 0 prompt bloat).
+
+    Never alters executed model, effort, scope, command, or exit code. Returns a list of
+    triggered recommendations (each with `applied: False`), or an empty list when none differ.
+    """
+    recs: list[dict[str, Any]] = []
+    wf = workflow if isinstance(workflow, dict) else {}
+    eff_dec = effort_decision if isinstance(effort_decision, dict) else {}
+    loop_sig = loop_signal if isinstance(loop_signal, dict) else {}
+
+    # Rule 1: reviewer --pass visual when workflow.visual_pass_applicable is False
+    if (
+        (role == "reviewer-visual" or (role == "reviewer" and pass_kind == "visual"))
+        and wf.get("visual_pass_applicable") is False
+    ):
+        recs.append(
+            {
+                "rule": "skip_inapplicable_visual_pass",
+                "recommended_action": "skip_visual_pass",
+                "actual_action": "run_visual_pass",
+                "reason": "workflow.visual_pass_applicable is False",
+                "applied": False,
+            }
+        )
+
+    # Rule 2: builder with guidance_mode == "autonomous" when mechanical_low is True
+    if (
+        role == "builder"
+        and str(guidance_mode or "autonomous").strip().lower() == "autonomous"
+        and eff_dec.get("mechanical_low") is True
+    ):
+        recs.append(
+            {
+                "rule": "directed_for_mechanical_low",
+                "recommended_action": 'guidance_mode="directed"',
+                "actual_action": 'guidance_mode="autonomous"',
+                "reason": "mechanical_low effort decision detected in autonomous guidance_mode",
+                "applied": False,
+            }
+        )
+
+    # Rule 3: repeated error loop detected
+    if loop_sig.get("loop_detected") is True:
+        streak = loop_sig.get("consecutive_same_error")
+        err_k = loop_sig.get("repeated_error_kind")
+        recs.append(
+            {
+                "rule": "pause_on_repeated_error_loop",
+                "recommended_action": "pause_and_inspect_loop",
+                "actual_action": "continue_run",
+                "reason": f"loop_detected=True (error_kind={err_k}, consecutive={streak})",
+                "applied": False,
+            }
+        )
+
+    return recs
 
 
 def summarize_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
@@ -3332,6 +3607,13 @@ def _cmd_parallel_builders(args: argparse.Namespace) -> int:
                          "complexity": str(shard.get("complexity") or getattr(args, "complexity", "") or ""),
                          "harness": str(shard.get("harness") or getattr(args, "harness", "triad") or "triad"),
                          "billing_mode": str(shard.get("billing_mode") or getattr(args, "billing_mode", "unknown") or "unknown"),
+                         "telemetry_source": str(shard.get("telemetry_source") or getattr(args, "telemetry_source", "") or ""),
+                         "measurement_kind": str(shard.get("measurement_kind") or getattr(args, "measurement_kind", "") or ""),
+                         "external_observer_id": str(shard.get("external_observer_id") or getattr(args, "external_observer_id", "") or ""),
+                         "retry_reason": str(shard.get("retry_reason") or getattr(args, "retry_reason", "") or ""),
+                         "resume_from_cycle_id": str(shard.get("resume_from_cycle_id") or getattr(args, "resume_from_cycle_id", "") or ""),
+                         "paused_at": str(shard.get("paused_at") or getattr(args, "paused_at", "") or ""),
+                         "resumed_at": str(shard.get("resumed_at") or getattr(args, "resumed_at", "") or ""),
                          "_parallel_capture": True})
             prompt_file_value = str(shard.get("prompt_file") or "")
             if prompt_file_value:
@@ -3536,6 +3818,9 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     run_out_md = run_artifacts_dir / f"{args.run_name}_out.md"
     run_final_md = run_artifacts_dir / f"{args.run_name}_final.md"
     run_meta_json = run_artifacts_dir / "run_meta.json"
+    agy_builder_settings_file = run_artifacts_dir / f"{args.run_name}_agy_builder.settings.json"
+    generated_agy_settings_file: pathlib.Path | None = None
+    builder_agy_settings: dict[str, Any] | None = None
     ws_lock = WorkspaceLock(args.workdir, role="builder", engine=engine, run_id=run_id)
     use_lock = not bool(getattr(args, "no_lock", False))
 
@@ -3628,6 +3913,13 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         agy_settings = bcfg.get("agy_settings")
         agy_skip = bool(bcfg.get("agy_skip_permissions", False))
         agy_wsl = _resolve_wsl_distro(None, bcfg, "agy_wsl_distro", "TRIAD_AGY_WSL_DISTRO")
+        resolved_agy_settings_path: str | None
+        if agy_settings:
+            resolved_agy_settings_path = str(agy_settings)
+        else:
+            builder_agy_settings = build_agy_builder_settings()
+            generated_agy_settings_file = agy_builder_settings_file.resolve()
+            resolved_agy_settings_path = str(generated_agy_settings_file)
         cmd = build_agy_command(
             model=model,
             effort=effort,
@@ -3635,7 +3927,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             sandbox=True,
             disable_slash_commands=bool(bcfg.get("disable_slash_commands", True)),
             no_server=True,
-            settings_path=str(agy_settings) if agy_settings else None,
+            settings_path=resolved_agy_settings_path,
             skip_permissions=agy_skip,
             wsl_distro=str(agy_wsl) if agy_wsl else None,
             wsl_cwd=str(pathlib.Path(args.workdir).resolve()) if agy_wsl else None,
@@ -3644,6 +3936,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         stdin_text = json.dumps({"event": "user", "message": {"content": effective_prompt_text}}, ensure_ascii=False) + "\n"
         plan_extra["agy_mode"] = agy_mode
         plan_extra["sandbox"] = True
+        if builder_agy_settings is not None:
+            plan_extra["builder_settings"] = builder_agy_settings
         if agy_wsl:
             plan_extra["wsl_distro"] = str(agy_wsl)
         plan_extra["disallowed_tools_count"] = 0
@@ -3694,6 +3988,32 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     )
     telemetry_plan_extra = {k: v for k, v in telemetry_fields.items() if k != "record_type"}
 
+    ledger_path = pathlib.Path(args.ledger) if args.ledger else None
+    loop_signal = (
+        inspect_cycle_loop_signals(ledger_path, cycle_id=telemetry_fields.get("cycle_id") or None, role_key="builder")
+        if ledger_path
+        else {"loop_detected": False}
+    )
+    if loop_signal.get("loop_detected"):
+        print(str(loop_signal.get("advisory") or ""), file=sys.stderr)
+    policy_shadow_enabled = bool(getattr(args, "policy_shadow", False) or prof.get("policy_shadow") is True)
+    shadow_recs = (
+        evaluate_policy_shadow(
+            role="builder",
+            workflow=prof.get("workflow"),
+            guidance_mode=guidance_mode,
+            effort_decision={"mechanical_low": mechanical_low},
+            loop_signal=loop_signal,
+        )
+        if policy_shadow_enabled
+        else []
+    )
+    advisory_extra: dict[str, Any] = {}
+    if loop_signal.get("loop_detected"):
+        advisory_extra["loop_signal"] = loop_signal
+    if policy_shadow_enabled and shadow_recs:
+        advisory_extra["shadow_recommendation"] = shadow_recs
+
     plan = {
         "role": "builder",
         "mode": active_mode,
@@ -3716,6 +4036,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         "ambiguous_effort": ambiguous_effort,
         "mixed_warning": mixed,
         **telemetry_plan_extra,
+        **advisory_extra,
         **plan_extra,
         "command": cmd,
     }
@@ -3762,6 +4083,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         run_artifacts_dir.mkdir(parents=True, exist_ok=True)
+        if engine == "agy" and builder_agy_settings is not None and generated_agy_settings_file is not None:
+            generated_agy_settings_file.write_text(json.dumps(builder_agy_settings, indent=2) + "\n", encoding="utf-8")
         # Remove any stale convenience outputs from prior runs with the same --run-name.
         for stale_p in (final_md, out_md, run_out_md, run_final_md):
             try:
@@ -3807,6 +4130,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
                 "slash_commands_loaded": parsed["init"].get("slash_commands"),
                 "skills_loaded": parsed["init"].get("skills"),
+                **({"session_id": parsed["session_id"]} if parsed.get("session_id") else {}),
             }
         elif engine == "codex":
             raw_log.write_bytes(proc_stdout)
@@ -3851,6 +4175,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "usage": parsed["usage"],
                 "agy_status": res.get("status"),
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
+                **({"conversation_id": parsed["conversation_id"]} if parsed.get("conversation_id") else {}),
             }
         else:  # omp
             stream_log.write_bytes(proc_stdout)
@@ -3881,6 +4206,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 "stop_reason": res.get("stop_reason"),
                 "error": res.get("error"),
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
+                **({"session_id": parsed["session_id"]} if parsed.get("session_id") else {}),
             }
 
         summary["mode"] = active_mode
@@ -3890,13 +4216,19 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         if summary.get("cost_usd") is not None:
             summary["api_equivalent_cost_usd"] = summary["cost_usd"]
         summary.update(telemetry_fields)
+        if advisory_extra:
+            summary.update(advisory_extra)
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
             summary["is_error"] = True
             summary["error_kind"] = "timeout"
         elif raw_rc != 0 or summary.get("is_error") or not final_text.strip():
-            err_info = detect_quota_error(proc_stdout) or detect_content_filter_error(proc_stdout)
+            err_info = (
+                detect_quota_error(proc_stdout)
+                or detect_content_filter_error(proc_stdout)
+                or detect_network_error(proc_stdout)
+            )
             if err_info:
                 summary.update(err_info)
                 summary["is_error"] = True
@@ -3911,6 +4243,8 @@ def _cmd_builder(args: argparse.Namespace) -> int:
                 status = "blocked_quota"
             elif error_kind == "content_filter":
                 status = "blocked_content_filter"
+            elif error_kind == "network_error":
+                status = "blocked_network"
             else:
                 status = "failed"
             # Never leave a stale final_md on failed runs.
@@ -3943,6 +4277,11 @@ def _cmd_builder(args: argparse.Namespace) -> int:
         )
         run_meta_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     finally:
+        if generated_agy_settings_file is not None:
+            try:
+                generated_agy_settings_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         if use_lock:
             ws_lock.release()
 
@@ -4175,6 +4514,30 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
     )
     telemetry_plan_extra = {k: v for k, v in telemetry_fields.items() if k != "record_type"}
 
+    loop_signal = (
+        inspect_cycle_loop_signals(ledger_path, cycle_id=cycle_id_val or None, role_key=role_key)
+        if ledger_path
+        else {"loop_detected": False}
+    )
+    if loop_signal.get("loop_detected"):
+        print(str(loop_signal.get("advisory") or ""), file=sys.stderr)
+    policy_shadow_enabled = bool(getattr(args, "policy_shadow", False) or prof.get("policy_shadow") is True)
+    shadow_recs = (
+        evaluate_policy_shadow(
+            role=role_key,
+            pass_kind=args.pass_kind,
+            workflow=prof.get("workflow"),
+            loop_signal=loop_signal,
+        )
+        if policy_shadow_enabled
+        else []
+    )
+    advisory_extra: dict[str, Any] = {}
+    if loop_signal.get("loop_detected"):
+        advisory_extra["loop_signal"] = loop_signal
+    if policy_shadow_enabled and shadow_recs:
+        advisory_extra["shadow_recommendation"] = shadow_recs
+
     plan = {
         "role": role_key,
         "engine": engine,
@@ -4207,6 +4570,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
             "block_kind": budget_block_kind or None,
         },
         **telemetry_plan_extra,
+        **advisory_extra,
         **plan_extra,
         "image_count": len(args.images or []),
         "command": cmd,
@@ -4424,6 +4788,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "ephemeral": ephemeral,
                 "slash_commands_loaded": parsed["init"].get("slash_commands"),
                 "skills_loaded": parsed["init"].get("skills"),
+                **({"session_id": parsed["session_id"]} if parsed.get("session_id") else {}),
             }
         elif engine == "agy":
             stream_log.write_bytes(proc_stdout)
@@ -4447,6 +4812,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "usage": parsed["usage"],
                 "agy_status": res.get("status"),
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
+                **({"conversation_id": parsed["conversation_id"]} if parsed.get("conversation_id") else {}),
             }
         else:  # omp
             stream_log.write_bytes(proc_stdout)
@@ -4475,6 +4841,7 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                 "stop_reason": res.get("stop_reason"),
                 "error": res.get("error"),
                 "is_error": parsed_err or (raw_rc != 0) or timed_out,
+                **({"session_id": parsed["session_id"]} if parsed.get("session_id") else {}),
             }
 
         summary["scope"] = effective_scope
@@ -4485,13 +4852,19 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
         if summary.get("cost_usd") is not None:
             summary["api_equivalent_cost_usd"] = summary["cost_usd"]
         summary.update(telemetry_fields)
+        if advisory_extra:
+            summary.update(advisory_extra)
         summary["timed_out"] = timed_out
         summary["timeout_sec"] = timeout_sec
         if timed_out:
             summary["is_error"] = True
             summary["error_kind"] = "timeout"
         elif raw_rc != 0 or summary.get("is_error") or not final_text.strip():
-            err_info = detect_quota_error(proc_stdout) or detect_content_filter_error(proc_stdout)
+            err_info = (
+                detect_quota_error(proc_stdout)
+                or detect_content_filter_error(proc_stdout)
+                or detect_network_error(proc_stdout)
+            )
             if err_info:
                 summary.update(err_info)
                 summary["is_error"] = True
@@ -4528,6 +4901,8 @@ def _cmd_reviewer(args: argparse.Namespace) -> int:
                     )
             elif error_kind == "content_filter":
                 status = "blocked_content_filter"
+            elif error_kind == "network_error":
+                status = "blocked_network"
             else:
                 status = "failed"
             # Never emit or preserve a stale verdict file when the review run failed.
@@ -4833,6 +5208,29 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
     telemetry_fields["record_type"] = "investigator_run"
     telemetry_fields["non_blocking"] = True
 
+    loop_signal = (
+        inspect_cycle_loop_signals(ledger_path, cycle_id=telemetry_fields.get("cycle_id") or None, role_key=role_key)
+        if ledger_path
+        else {"loop_detected": False}
+    )
+    if loop_signal.get("loop_detected"):
+        print(str(loop_signal.get("advisory") or ""), file=sys.stderr)
+    policy_shadow_enabled = bool(getattr(args, "policy_shadow", False) or prof.get("policy_shadow") is True)
+    shadow_recs = (
+        evaluate_policy_shadow(
+            role=role_key,
+            workflow=prof.get("workflow"),
+            loop_signal=loop_signal,
+        )
+        if policy_shadow_enabled
+        else []
+    )
+    advisory_extra: dict[str, Any] = {}
+    if loop_signal.get("loop_detected"):
+        advisory_extra["loop_signal"] = loop_signal
+    if policy_shadow_enabled and shadow_recs:
+        advisory_extra["shadow_recommendation"] = shadow_recs
+
     effort_decision_payload = {
         **dataclasses.asdict(effort_dec),
         "effort": effort,
@@ -4874,6 +5272,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
             "lock_enabled": use_lock,
             "lock_path": str(ws_lock.lock_path),
             **{k: v for k, v in telemetry_fields.items() if k != "record_type"},
+            **advisory_extra,
         }
         if engine == "agy":
             plan["readonly_settings"] = readonly_settings
@@ -5018,6 +5417,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
                 "tool_calls": parsed.get("tool_calls"),
                 **({"usage": parsed["usage"]} if parsed.get("usage") else {}),
                 "ephemeral": ephemeral,
+                **({"session_id": parsed["session_id"]} if parsed.get("session_id") else {}),
             }
         elif engine == "agy":
             parsed = parse_agy_stream(proc_stdout)
@@ -5030,6 +5430,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
                 "tool_calls": parsed.get("tool_calls"),
                 "usage": parsed.get("usage"),
                 "agy_status": res.get("status"),
+                **({"conversation_id": parsed["conversation_id"]} if parsed.get("conversation_id") else {}),
             }
         else:  # omp
             parsed = parse_omp_stream(proc_stdout)
@@ -5047,6 +5448,7 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
                 "ephemeral": ephemeral,
                 "stop_reason": res.get("stop_reason"),
                 "error": res.get("error"),
+                **({"session_id": parsed["session_id"]} if parsed.get("session_id") else {}),
             }
 
         summary: dict[str, Any] = {
@@ -5078,12 +5480,18 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
         if cost_val is not None:
             summary["api_equivalent_cost_usd"] = cost_val
         summary.update(telemetry_fields)
+        if advisory_extra:
+            summary.update(advisory_extra)
 
         if timed_out:
             summary["is_error"] = True
             summary["error_kind"] = "timeout"
         elif raw_rc != 0 or summary["is_error"] or not final_text.strip():
-            err_info = detect_quota_error(proc_stdout) or detect_content_filter_error(proc_stdout)
+            err_info = (
+                detect_quota_error(proc_stdout)
+                or detect_content_filter_error(proc_stdout)
+                or detect_network_error(proc_stdout)
+            )
             if err_info:
                 summary.update(err_info)
                 summary["is_error"] = True
@@ -5110,6 +5518,8 @@ def _cmd_investigator(args: argparse.Namespace) -> int:
                     status = "blocked_quota"
                 elif summary.get("error_kind") == "content_filter":
                     status = "blocked_content_filter"
+                elif summary.get("error_kind") == "network_error":
+                    status = "blocked_network"
                 else:
                     status = "failed"
             else:
@@ -5254,6 +5664,13 @@ def _cmd_cycle(args: argparse.Namespace) -> int:
             billing_mode=args.billing_mode,
             actual_billed_usd=args.actual_billed_usd,
             subscription_quota_deltas=quota_deltas,
+            telemetry_source=getattr(args, "telemetry_source", "") or None,
+            measurement_kind=getattr(args, "measurement_kind", "") or None,
+            external_observer_id=getattr(args, "external_observer_id", "") or None,
+            retry_reason=getattr(args, "retry_reason", "") or None,
+            resume_from_cycle_id=getattr(args, "resume_from_cycle_id", "") or None,
+            paused_at=getattr(args, "paused_at", "") or None,
+            resumed_at=getattr(args, "resumed_at", "") or None,
             notes=args.notes,
         )
         _eval_report.append_cycle_outcome(pathlib.Path(args.ledger), rec)
@@ -5368,6 +5785,53 @@ def _cmd_install_global(args: argparse.Namespace) -> int:
     return int(_install_global.main(_strip_leading_dashdash(args.extra)))
 
 
+def _add_phase1_telemetry_args(parser: argparse.ArgumentParser, *, include_policy_shadow: bool = False) -> None:
+    """Register optional Phase 1 additive telemetry, retry taxonomy, and resume lineage CLI flags."""
+    parser.add_argument(
+        "--telemetry-source",
+        default="",
+        help="Optional telemetry producer/source label (e.g., triad, external-observer)",
+    )
+    parser.add_argument(
+        "--measurement-kind",
+        choices=("",) + MEASUREMENT_KINDS,
+        default="",
+        help="Optional measurement provenance (measured, estimated, inferred, unknown)",
+    )
+    parser.add_argument(
+        "--external-observer-id",
+        default="",
+        help="Optional external telemetry observer identifier for cross-system diagnostics",
+    )
+    parser.add_argument(
+        "--retry-reason",
+        choices=("",) + RETRY_REASONS,
+        default="",
+        help="Optional retry cause classification (impl_revision, user_scope_change, network_error, tool_error, quota_limit, unknown)",
+    )
+    parser.add_argument(
+        "--resume-from-cycle-id",
+        default="",
+        help="Optional prior cycle_id when resuming after a pause or quota window",
+    )
+    parser.add_argument(
+        "--paused-at",
+        default="",
+        help="Optional ISO timestamp when the prior run/cycle paused",
+    )
+    parser.add_argument(
+        "--resumed-at",
+        default="",
+        help="Optional ISO timestamp when work resumed",
+    )
+    if include_policy_shadow:
+        parser.add_argument(
+            "--policy-shadow",
+            action="store_true",
+            help="Enable log-only deterministic policy shadow recommendations (0 LLM calls, 0 prompt bloat)",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="triad", description="TRIAD-Orchestration model-agnostic CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -5425,6 +5889,7 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--codex-skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check to Codex CLI")
     pb.add_argument("--ledger", default=None)
     pb.add_argument("--dry-run", action="store_true")
+    _add_phase1_telemetry_args(pb, include_policy_shadow=True)
     pb.set_defaults(func=_cmd_builder)
 
     pr = sub.add_parser("reviewer", help="Run Independent Reviewer CLI (Pass 1 visual or Pass 2 binary/technical)")
@@ -5490,6 +5955,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--codex-skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check to Codex CLI")
     pr.add_argument("--ledger", default=None)
     pr.add_argument("--dry-run", action="store_true")
+    _add_phase1_telemetry_args(pr, include_policy_shadow=True)
     pr.set_defaults(func=_cmd_reviewer)
 
     pinv = sub.add_parser("investigator", help="Run strictly read-only Investigator CLI (discovery, log triage, RE)")
@@ -5533,6 +5999,7 @@ def main(argv: list[str] | None = None) -> int:
     pinv.add_argument("--codex-skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check to Codex CLI")
     pinv.add_argument("--ledger", default=None)
     pinv.add_argument("--dry-run", action="store_true")
+    _add_phase1_telemetry_args(pinv, include_policy_shadow=True)
     pinv.set_defaults(func=_cmd_investigator)
 
     ppb = sub.add_parser("parallel-builders", help="Run disjoint Builder shards concurrently")
@@ -5552,6 +6019,7 @@ def main(argv: list[str] | None = None) -> int:
     ppb.add_argument("--complexity", choices=["", "low", "medium", "high", "xhigh", "max"], default="", help="Optional complexity tag forwarded to all parallel workers")
     ppb.add_argument("--harness", default="triad", help="Optional workflow harness label forwarded to all parallel workers")
     ppb.add_argument("--billing-mode", choices=list(_eval_report.BILLING_MODES), default="unknown", help="Optional billing model tag forwarded to all parallel workers")
+    _add_phase1_telemetry_args(ppb, include_policy_shadow=False)
     ppb.add_argument("--dry-run", action="store_true")
     ppb.set_defaults(func=_cmd_parallel_builders)
 
@@ -5593,6 +6061,7 @@ def main(argv: list[str] | None = None) -> int:
     pcyc_rec.add_argument("--quota-unmeasured", action="store_true", help="Mark quota delta as unmeasured (e.g., window reset occurred mid-cycle)")
     pcyc_rec.add_argument("--quota-note", default=None, help="Optional quota measurement note")
     pcyc_rec.add_argument("--notes", default=None, help="Optional short sanitized outcome note")
+    _add_phase1_telemetry_args(pcyc_rec, include_policy_shadow=False)
     pcyc_rec.set_defaults(func=_cmd_cycle)
 
     pcyc_list = pcyc_sub.add_parser("list", help="List linked Builder-Reviewer cycles from one or more JSONL ledgers")

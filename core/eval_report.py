@@ -26,6 +26,7 @@ import datetime as dt
 import json
 import math
 import pathlib
+import re
 import statistics
 import sys
 from typing import Any
@@ -38,6 +39,7 @@ ACCEPTANCE_STATUSES = (
     "blocked_quota",
     "blocked_tool",
     "blocked_content_filter",
+    "blocked_network",
     "blocked_budget",
     "blocked_lock",
     "timed_out",
@@ -47,12 +49,25 @@ BLOCKED_STATUSES = frozenset(
         "blocked_quota",
         "blocked_tool",
         "blocked_content_filter",
+        "blocked_network",
         "blocked_budget",
         "blocked_lock",
         "timed_out",
     }
 )
 BILLING_MODES = ("unknown", "subscription", "api", "mixed")
+MEASUREMENT_KINDS = ("measured", "estimated", "inferred", "unknown")
+RETRY_REASONS = (
+    "impl_revision",
+    "user_scope_change",
+    "network_error",
+    "tool_error",
+    "quota_limit",
+    "unknown",
+)
+NON_IMPL_RETRY_REASONS = frozenset(
+    {"user_scope_change", "network_error", "quota_limit", "tool_error"}
+)
 EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 EFFORT_RANK = {name: idx for idx, name in enumerate(EFFORT_ORDER)}
 
@@ -71,6 +86,7 @@ _BLOCKER_BY_STATUS = {
     "blocked_quota": "quota_exceeded",
     "blocked_tool": "tool_error",
     "blocked_content_filter": "content_filter",
+    "blocked_network": "network_error",
     "blocked_budget": "budget_exceeded",
     "blocked_lock": "workspace_lock",
     "timed_out": "timeout",
@@ -86,6 +102,82 @@ _TOOL_ERROR_KINDS = frozenset(
         "environment_error",
     }
 )
+
+_SHADOW_REC_ALLOWED_KEYS = (
+    "rule",
+    "recommended_action",
+    "actual_action",
+    "reason",
+    "applied",
+    "role",
+    "run_id",
+    "cycle_id",
+)
+
+_PRIVACY_PATH_PATTERNS = (
+    re.compile(r"file://[^\r\n\"'`,;|<>\]}]+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n\"'`,;|<>\]}]+"),
+    re.compile(r"\\\\[^\r\n\"'`,;|<>\]}]+"),
+    re.compile(r"(?<![A-Za-z0-9/])/(?:home|Users|mnt|tmp|var|opt|etc|root|srv|private|Volumes|usr|bin|lib|proc|dev|sys|workspace)/[^\r\n\"'`,;|<>\]}]*"),
+    re.compile(r"(?<![A-Za-z0-9/:-])/(?![/\s])(?:[A-Za-z0-9._()+-]+(?: [A-Za-z0-9._()+-]+)*/)+(?:[A-Za-z0-9._()+-]+(?: [A-Za-z0-9._()+-]+)*)?"),
+)
+
+
+def _redact_path_match(match: re.Match[str]) -> str:
+    s = match.group(0)
+    suffix = ""
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1]
+        suffix = ")" + suffix
+    if not s:
+        return match.group(0)
+    return "<redacted-path>" + suffix
+
+
+def _sanitize_report_str(val: Any) -> str:
+    """Scrub absolute filesystem paths and normalize newlines in report metadata strings."""
+    if not isinstance(val, str):
+        return ""
+    text = re.sub(r"[\r\n\t]+", " ", val).strip()
+    for pat in _PRIVACY_PATH_PATTERNS:
+        text = pat.sub(_redact_path_match, text)
+    return text
+
+
+def _sanitize_shadow_recommendation(raw: Any) -> dict[str, Any] | None:
+    """Return a privacy-safe copy of a shadow_recommendation dict containing allowlisted keys only."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in _SHADOW_REC_ALLOWED_KEYS:
+        if key not in raw or raw[key] is None:
+            continue
+        val = raw[key]
+        if key == "applied":
+            if isinstance(val, bool):
+                out[key] = val
+        else:
+            if not isinstance(val, str):
+                continue
+            cleaned = _sanitize_report_str(val)
+            if cleaned:
+                out[key] = cleaned
+    return out if out else None
+
+
+def _extract_shadow_recommendations(rec: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_sr = rec.get("shadow_recommendation")
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_sr, dict):
+        sanitized = _sanitize_shadow_recommendation(raw_sr)
+        if sanitized is not None:
+            items.append(sanitized)
+    elif isinstance(raw_sr, list):
+        for elem in raw_sr:
+            sanitized = _sanitize_shadow_recommendation(elem)
+            if sanitized is not None:
+                items.append(sanitized)
+    return items
 
 
 def _clean_tag(val: Any, default: str) -> str:
@@ -193,11 +285,18 @@ def build_cycle_outcome_record(
     actual_billed_usd: float | None = None,
     subscription_quota_deltas: list[dict[str, Any]] | None = None,
     blocker_kind: str | None = None,
+    telemetry_source: str | None = None,
+    measurement_kind: str | None = None,
+    external_observer_id: str | None = None,
+    retry_reason: str | None = None,
+    resume_from_cycle_id: str | None = None,
+    paused_at: str | None = None,
+    resumed_at: str | None = None,
     notes: str | None = None,
     timestamp_utc: str | None = None,
 ) -> dict[str, Any]:
     """Build and validate a `record_type='cycle_outcome'` JSONL ledger event."""
-    cid = str(cycle_id or "").strip()
+    cid = _sanitize_report_str(cycle_id) if isinstance(cycle_id, str) else ""
     if not cid:
         raise ValueError("cycle_id must be a non-empty string")
     acc = str(acceptance or "").strip().lower()
@@ -218,6 +317,22 @@ def build_cycle_outcome_record(
         comp_norm = str(complexity).strip().lower()
         if comp_norm not in EFFORT_ORDER:
             raise ValueError(f"Invalid complexity {complexity!r}: expected one of {EFFORT_ORDER}")
+
+    mk_norm: str | None = None
+    if measurement_kind is not None and str(measurement_kind).strip():
+        mk_norm = str(measurement_kind).strip().lower()
+        if mk_norm not in MEASUREMENT_KINDS:
+            raise ValueError(
+                f"Invalid measurement_kind {measurement_kind!r}: expected one of {MEASUREMENT_KINDS}"
+            )
+
+    rr_norm: str | None = None
+    if retry_reason is not None and str(retry_reason).strip():
+        rr_norm = str(retry_reason).strip().lower()
+        if rr_norm not in RETRY_REASONS:
+            raise ValueError(
+                f"Invalid retry_reason {retry_reason!r}: expected one of {RETRY_REASONS}"
+            )
 
     actual_val: float | None = None
     if actual_billed_usd is not None:
@@ -252,6 +367,22 @@ def build_cycle_outcome_record(
         rec["complexity"] = comp_norm
     if harness and str(harness).strip():
         rec["harness"] = str(harness).strip()
+    if telemetry_source and str(telemetry_source).strip():
+        rec["telemetry_source"] = str(telemetry_source).strip()
+    if mk_norm:
+        rec["measurement_kind"] = mk_norm
+    if external_observer_id and str(external_observer_id).strip():
+        rec["external_observer_id"] = str(external_observer_id).strip()
+    if rr_norm:
+        rec["retry_reason"] = rr_norm
+    if isinstance(resume_from_cycle_id, str):
+        rf_clean = _sanitize_report_str(resume_from_cycle_id)
+        if rf_clean:
+            rec["resume_from_cycle_id"] = rf_clean
+    if paused_at and str(paused_at).strip():
+        rec["paused_at"] = str(paused_at).strip()
+    if resumed_at and str(resumed_at).strip():
+        rec["resumed_at"] = str(resumed_at).strip()
     if notes and str(notes).strip():
         rec["notes"] = str(notes).strip()
     return rec
@@ -313,11 +444,36 @@ def load_ledger_records(ledger_paths: list[pathlib.Path | str]) -> dict[str, Any
         else:
             deduped_runs.append(rec)
 
+    # Non-destructive cross-system diagnostics: count distinct run_ids sharing the same
+    # (engine, session_id/conversation_id) without dropping any rows.
+    run_ids_by_session: dict[tuple[str, str], set[str]] = {}
+    measurement_kind_counts: dict[str, int] = {}
+    telemetry_sources_set: set[str] = set()
+    for rec in deduped_runs:
+        rid = str(rec.get("run_id") or "").strip()
+        eng = _clean_tag(rec.get("engine"), "unknown").lower()
+        sid = str(rec.get("session_id") or rec.get("conversation_id") or "").strip()
+        if rid and sid:
+            run_ids_by_session.setdefault((eng, sid), set()).add(rid)
+    duplicate_session_ids_detected = sum(
+        len(rids) for rids in run_ids_by_session.values() if len(rids) > 1
+    )
+    for rec in (*deduped_runs, *outcomes):
+        mk = _clean_tag(rec.get("measurement_kind"), "").lower()
+        if mk:
+            measurement_kind_counts[mk] = measurement_kind_counts.get(mk, 0) + 1
+        tsrc = _sanitize_report_str(rec.get("telemetry_source"))
+        if tsrc:
+            telemetry_sources_set.add(tsrc)
+
     return {
         "runs": deduped_runs,
         "outcomes": outcomes,
         "malformed_lines": malformed_lines,
         "duplicate_run_ids_skipped": duplicate_run_ids_skipped,
+        "duplicate_session_ids_detected": duplicate_session_ids_detected,
+        "measurement_kind_counts": measurement_kind_counts,
+        "telemetry_sources": sorted(telemetry_sources_set),
         "missing_files": missing_files,
     }
 
@@ -332,6 +488,8 @@ def classify_run_outcome(rec: dict[str, Any]) -> tuple[str, str, str | None]:
         return ("blocked", "blocked_quota", "quota_exceeded")
     if status == "blocked_content_filter" or err_kind == "content_filter":
         return ("blocked", "blocked_content_filter", "content_filter")
+    if status == "blocked_network" or err_kind == "network_error":
+        return ("blocked", "blocked_network", "network_error")
     if status == "blocked_budget" or err_kind in (
         "reviewer_pass_cap_exceeded",
         "reviewer_token_budget_exceeded",
@@ -397,7 +555,8 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
     unlinked_runs: list[dict[str, Any]] = []
 
     for rec in runs:
-        cid = str(rec.get("cycle_id") or "").strip()
+        raw_cid = rec.get("cycle_id")
+        cid = _sanitize_report_str(raw_cid) if isinstance(raw_cid, str) else ""
         if not cid:
             unlinked_runs.append(rec)
             continue
@@ -406,7 +565,8 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
         runs_by_cycle.setdefault(cid, []).append(rec)
 
     for rec in outcomes:
-        cid = str(rec.get("cycle_id") or "").strip()
+        raw_cid = rec.get("cycle_id")
+        cid = _sanitize_report_str(raw_cid) if isinstance(raw_cid, str) else ""
         if not cid:
             continue
         if cid not in runs_by_cycle and cid not in outcomes_by_cycle:
@@ -481,9 +641,50 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
             }
             final_builder = dict(initial_builder)
 
-        # Retries, escalations, and fallbacks
+        # Retries, escalations, fallbacks, and additive retry_reason breakdown
         builder_retries = max(0, len(builder_runs) - 1)
         reviewer_retries = max(0, len(pass1_runs) - 1) + max(0, len(pass2_runs) - 1)
+        retry_reason_breakdown: dict[str, int] = {}
+        explicit_outcome_retry_reason = (
+            _clean_tag(latest_outcome.get("retry_reason"), "").lower()
+            if latest_outcome is not None
+            else ""
+        )
+        if explicit_outcome_retry_reason not in RETRY_REASONS:
+            explicit_outcome_retry_reason = ""
+
+        def _infer_retry_reason_from_prev(prev_run: dict[str, Any]) -> str:
+            p_err = _clean_tag(prev_run.get("error_kind"), "").lower()
+            p_stat = _clean_tag(prev_run.get("status"), "").lower()
+            if p_err == "network_error" or p_stat == "blocked_network":
+                return "network_error"
+            if p_err == "quota_exceeded" or p_stat == "blocked_quota":
+                return "quota_limit"
+            if p_err in _TOOL_ERROR_KINDS or p_stat == "blocked_tool":
+                return "tool_error"
+            return ""
+
+        for role_runs in (builder_runs, pass1_runs, pass2_runs):
+            for idx in range(1, len(role_runs)):
+                cur_r = role_runs[idx]
+                rr = _clean_tag(cur_r.get("retry_reason"), "").lower()
+                if rr not in RETRY_REASONS:
+                    rr = _infer_retry_reason_from_prev(role_runs[idx - 1]) or explicit_outcome_retry_reason or "unknown"
+                retry_reason_breakdown[rr] = retry_reason_breakdown.get(rr, 0) + 1
+        if not retry_reason_breakdown:
+            # Capture explicit retry_reason tags even when only a single attempt ran in this cycle.
+            # Prefer explicit run-level tags over outcome-level tags so a single logical retry tagged
+            # on both the resumed run and the cycle outcome is not double-counted.
+            run_retry_reasons = [
+                rr
+                for rec_item in c_runs
+                if (rr := _clean_tag(rec_item.get("retry_reason"), "").lower()) in RETRY_REASONS
+            ]
+            if run_retry_reasons:
+                for rr in run_retry_reasons:
+                    retry_reason_breakdown[rr] = retry_reason_breakdown.get(rr, 0) + 1
+            elif explicit_outcome_retry_reason:
+                retry_reason_breakdown[explicit_outcome_retry_reason] = 1
         escalations = 0
         fallback_uses = 0
         prev_builder_rank: int | None = None
@@ -663,8 +864,49 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                 for r in pass_runs
             ]
 
-        cycles.append(
-            {
+        # Additive resume lineage, shadow recommendations, and telemetry provenance
+        resume_from_val = ""
+        paused_at_val = ""
+        resumed_at_val = ""
+        tel_source_val = ""
+        meas_kind_val = ""
+        ext_obs_val = ""
+        for rec_item in (*c_outcomes, *c_runs):
+            if not resume_from_val:
+                raw_rf = rec_item.get("resume_from_cycle_id")
+                resume_from_val = _sanitize_report_str(raw_rf) if isinstance(raw_rf, str) else ""
+            if not paused_at_val:
+                paused_at_val = _clean_tag(rec_item.get("paused_at"), "")
+            if not resumed_at_val:
+                resumed_at_val = _clean_tag(rec_item.get("resumed_at"), "")
+            if not tel_source_val:
+                tel_source_val = _sanitize_report_str(rec_item.get("telemetry_source"))
+            if not meas_kind_val:
+                meas_kind_val = _sanitize_report_str(rec_item.get("measurement_kind")).lower()
+            if not ext_obs_val:
+                ext_obs_val = _sanitize_report_str(rec_item.get("external_observer_id"))
+
+        resume_lineage: dict[str, str] = {}
+        if resume_from_val:
+            resume_lineage["resume_from_cycle_id"] = resume_from_val
+        if paused_at_val:
+            resume_lineage["paused_at"] = paused_at_val
+        if resumed_at_val:
+            resume_lineage["resumed_at"] = resumed_at_val
+
+        telemetry_provenance: dict[str, str] = {}
+        if tel_source_val:
+            telemetry_provenance["telemetry_source"] = tel_source_val
+        if meas_kind_val:
+            telemetry_provenance["measurement_kind"] = meas_kind_val
+        if ext_obs_val:
+            telemetry_provenance["external_observer_id"] = ext_obs_val
+
+        shadow_recommendations: list[dict[str, Any]] = []
+        for r in c_runs:
+            shadow_recommendations.extend(_extract_shadow_recommendations(r))
+
+        cycle_entry: dict[str, Any] = {
                 "cycle_id": cid,
                 "task_id": task_id,
                 "project_type": project_type,
@@ -726,15 +968,109 @@ def aggregate_cycles(loaded: dict[str, Any]) -> dict[str, Any]:
                     "subscription_quota_by_provider_window": quota_buckets,
                 },
             }
-        )
+        if retry_reason_breakdown:
+            cycle_entry["retry_reason_breakdown"] = retry_reason_breakdown
+        if resume_lineage:
+            cycle_entry["resume_lineage"] = resume_lineage
+        if telemetry_provenance:
+            cycle_entry["telemetry_provenance"] = telemetry_provenance
+        if shadow_recommendations:
+            cycle_entry["shadow_recommendations"] = shadow_recommendations
+        cycles.append(cycle_entry)
+
+    unlinked_shadow_recommendations: list[dict[str, Any]] = []
+    for r in unlinked_runs:
+        unlinked_shadow_recommendations.extend(_extract_shadow_recommendations(r))
 
     return {
         "cycles": cycles,
         "unlinked_runs_count": len(unlinked_runs),
+        "unlinked_shadow_recommendations": unlinked_shadow_recommendations,
         "duplicate_run_ids_skipped": loaded["duplicate_run_ids_skipped"],
+        "duplicate_session_ids_detected": loaded.get("duplicate_session_ids_detected", 0),
+        "measurement_kind_counts": loaded.get("measurement_kind_counts", {}),
+        "telemetry_sources": loaded.get("telemetry_sources", []),
         "malformed_lines": loaded["malformed_lines"],
         "missing_files": loaded["missing_files"],
     }
+
+
+def _build_resume_lineage_summary(cycles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build read-only resume chains linking `resume_from_cycle_id -> cycle_id` without double-counting base totals."""
+    by_id: dict[str, dict[str, Any]] = {str(c["cycle_id"]): c for c in cycles}
+    children_by_parent: dict[str, list[str]] = {}
+    resumed_ids: set[str] = set()
+    for c in cycles:
+        rl = c.get("resume_lineage") or {}
+        raw_parent = rl.get("resume_from_cycle_id")
+        parent = _sanitize_report_str(raw_parent) if isinstance(raw_parent, str) else ""
+        cid = str(c["cycle_id"])
+        if parent and parent != cid:
+            children_by_parent.setdefault(parent, []).append(cid)
+            resumed_ids.add(cid)
+
+    if not children_by_parent:
+        return []
+
+    candidate_starts: list[str] = []
+    seen_starts: set[str] = set()
+    for parent in sorted(children_by_parent):
+        if parent not in resumed_ids and parent not in seen_starts:
+            seen_starts.add(parent)
+            candidate_starts.append(parent)
+    # Include cyclic components deterministically even when rooted chains also exist.
+    for parent in sorted(children_by_parent):
+        if parent not in seen_starts:
+            seen_starts.add(parent)
+            candidate_starts.append(parent)
+
+    chains: list[dict[str, Any]] = []
+    global_visited: set[str] = set()
+    for root in candidate_starts:
+        if root in global_visited:
+            continue
+        chain_ids: list[str] = []
+        queue = [root]
+        while queue:
+            cur = queue.pop(0)
+            if cur in global_visited:
+                continue
+            global_visited.add(cur)
+            chain_ids.append(cur)
+            for nxt in children_by_parent.get(cur, []):
+                if nxt not in global_visited:
+                    queue.append(nxt)
+
+        total_dur = 0.0
+        total_tok = 0
+        tok_present = False
+        total_api_usd = 0.0
+        usd_present = False
+        for cid in chain_ids:
+            cyc = by_id.get(cid)
+            if cyc is None:
+                continue
+            total_dur += float((cyc.get("duration_sec") or {}).get("total") or 0.0)
+            ctok = (cyc.get("tokens") or {}).get("total")
+            if ctok is not None:
+                tok_present = True
+                total_tok += int(ctok)
+            cusd = (cyc.get("cost_accounting") or {}).get("api_equivalent_cost_usd")
+            if cusd is not None:
+                usd_present = True
+                total_api_usd += float(cusd)
+
+        chains.append(
+            {
+                "root_cycle_id": root,
+                "chain_cycle_ids": chain_ids,
+                "present_cycles_count": sum(1 for cid in chain_ids if cid in by_id),
+                "total_duration_sec": round(total_dur, 2),
+                "total_tokens": total_tok if tok_present else None,
+                "api_equivalent_cost_usd": round(total_api_usd, 6) if usd_present else None,
+            }
+        )
+    return chains
 
 
 def _stat_summary(values: list[float]) -> dict[str, Any]:
@@ -1239,6 +1575,52 @@ def build_evaluation_report(
         for _, items in sorted(by_stratum.items())
     ]
 
+    # Additive Phase 1 summaries (retry reasons, resume lineage, policy shadow mode)
+    retry_by_reason: dict[str, int] = {}
+    shadow_by_rule: dict[str, int] = {}
+    shadow_by_action: dict[str, int] = {}
+    shadow_total = 0
+    shadow_cycles = 0
+    for c in cycles:
+        for rr, cnt in (c.get("retry_reason_breakdown") or {}).items():
+            retry_by_reason[rr] = retry_by_reason.get(rr, 0) + int(cnt)
+        srs = c.get("shadow_recommendations") or []
+        if srs:
+            shadow_cycles += 1
+            for item in srs:
+                shadow_total += 1
+                rule_name = _sanitize_report_str(_clean_tag(item.get("rule"), "unknown")) or "unknown"
+                act_name = _sanitize_report_str(_clean_tag(item.get("recommended_action"), "unknown")) or "unknown"
+                shadow_by_rule[rule_name] = shadow_by_rule.get(rule_name, 0) + 1
+                shadow_by_action[act_name] = shadow_by_action.get(act_name, 0) + 1
+
+    # Also aggregate shadow recommendations from unlinked runs without inflating cycles_with_recommendations.
+    for item in agg.get("unlinked_shadow_recommendations") or []:
+        shadow_total += 1
+        rule_name = _sanitize_report_str(_clean_tag(item.get("rule"), "unknown")) or "unknown"
+        act_name = _sanitize_report_str(_clean_tag(item.get("recommended_action"), "unknown")) or "unknown"
+        shadow_by_rule[rule_name] = shadow_by_rule.get(rule_name, 0) + 1
+        shadow_by_action[act_name] = shadow_by_action.get(act_name, 0) + 1
+
+    non_impl_breakdown = {
+        k: retry_by_reason.get(k, 0)
+        for k in ("user_scope_change", "network_error", "quota_limit", "tool_error")
+    }
+    retry_reason_summary = {
+        "impl_revision": retry_by_reason.get("impl_revision", 0),
+        "non_impl_retries": sum(non_impl_breakdown.values()),
+        "non_impl_breakdown": non_impl_breakdown,
+        "unknown": retry_by_reason.get("unknown", 0),
+        "by_reason": retry_by_reason,
+    }
+    resume_lineage_summary = _build_resume_lineage_summary(cycles)
+    policy_shadow_summary = {
+        "total_recommendations": shadow_total,
+        "cycles_with_recommendations": shadow_cycles,
+        "by_rule": shadow_by_rule,
+        "by_action": shadow_by_action,
+    }
+
     global_limitations: list[str] = [COST_ACCOUNTING_DISCLAIMER]
     if agg["unlinked_runs_count"] > 0:
         global_limitations.append(
@@ -1247,6 +1629,10 @@ def build_evaluation_report(
     if agg["duplicate_run_ids_skipped"] > 0:
         global_limitations.append(
             f"{agg['duplicate_run_ids_skipped']} duplicate run record(s) with identical `run_id` were deduplicated."
+        )
+    if agg.get("duplicate_session_ids_detected", 0) > 0:
+        global_limitations.append(
+            f"{agg['duplicate_session_ids_detected']} distinct `run_id` record(s) shared an `(engine, session_id/conversation_id)` pair (retained non-destructively for multi-turn/resumed diagnostics)."
         )
     if agg["malformed_lines"] > 0:
         global_limitations.append(f"{agg['malformed_lines']} malformed JSONL line(s) were skipped.")
@@ -1282,11 +1668,23 @@ def build_evaluation_report(
         "data_quality": {
             "unlinked_runs_count": agg["unlinked_runs_count"],
             "duplicate_run_ids_skipped": agg["duplicate_run_ids_skipped"],
+            "duplicate_session_ids_detected": agg.get("duplicate_session_ids_detected", 0),
+            "measurement_kind_counts": agg.get("measurement_kind_counts", {}),
+            "telemetry_sources": sorted(
+                {
+                    cleaned
+                    for src in (agg.get("telemetry_sources") or [])
+                    if (cleaned := _sanitize_report_str(src))
+                }
+            ),
             "malformed_lines": agg["malformed_lines"],
             "missing_files": agg["missing_files"],
             "tokens_coverage": f"{tokens_reported_runs}/{total_runs}" if total_runs > 0 else "0/0",
             "api_equivalent_cost_coverage": f"{api_equiv_reported_runs}/{total_runs}" if total_runs > 0 else "0/0",
         },
+        "retry_reason_summary": retry_reason_summary,
+        "resume_lineage_summary": resume_lineage_summary,
+        "policy_shadow_summary": policy_shadow_summary,
         "cost_accounting": {
             "disclaimer": COST_ACCOUNTING_DISCLAIMER,
             "api_equivalent_cost_usd_total": round(total_api_equiv_usd, 6) if api_equiv_reported_runs > 0 else None,
@@ -1575,6 +1973,78 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                     f"| `{c['cycle_id']}` | {ir} | {id_sec:.1f} | {_fmt_int(itok)} |"
                 )
             lines.append("")
+
+    # Conditionally render Phase 1 additive sections only when data is present
+    rr_sum = report.get("retry_reason_summary") or {}
+    rr_by = rr_sum.get("by_reason") or {}
+    if rr_by:
+        lines.append("## Retry Reasons")
+        lines.append("")
+        lines.append(
+            f"- **Implementation Revisions (`impl_revision`):** `{rr_sum.get('impl_revision', 0)}` | "
+            f"**Non-Implementation Retries:** `{rr_sum.get('non_impl_retries', 0)}` | "
+            f"**Unknown:** `{rr_sum.get('unknown', 0)}`"
+        )
+        rr_pairs = ", ".join(f"{k}={v}" for k, v in sorted(rr_by.items()))
+        lines.append(f"- **Breakdown:** `{rr_pairs}`")
+        lines.append("")
+
+    resume_chains = report.get("resume_lineage_summary") or []
+    if resume_chains:
+        lines.append("## Resume Lineage")
+        lines.append("")
+        lines.append("| Chain | Cycles Present | Total Dur (s) | Total Tokens | API-Equiv USD |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: |")
+        for ch in resume_chains:
+            chain_str = " -> ".join(f"`{cid}`" for cid in ch.get("chain_cycle_ids", []))
+            lines.append(
+                f"| {chain_str} | {ch.get('present_cycles_count', 0)} | "
+                f"{float(ch.get('total_duration_sec') or 0.0):.1f} | "
+                f"{_fmt_int(ch.get('total_tokens'))} | "
+                f"{_fmt_num(ch.get('api_equivalent_cost_usd'), prefix='$', decimals=4)} |"
+            )
+        lines.append("")
+
+    ps_sum = report.get("policy_shadow_summary") or {}
+    if int(ps_sum.get("total_recommendations") or 0) > 0:
+        lines.append("## Policy Shadow Summary (Log-Only, Not Applied)")
+        lines.append("")
+        lines.append(
+            f"- **Triggered Recommendations:** `{ps_sum['total_recommendations']}` across "
+            f"`{ps_sum.get('cycles_with_recommendations', 0)}` cycle(s) (`applied=false`)"
+        )
+        if ps_sum.get("by_rule"):
+            rules_str = ", ".join(
+                f"{_sanitize_report_str(k)}={v}" for k, v in sorted(ps_sum["by_rule"].items())
+            )
+            lines.append(f"- **By Rule:** `{rules_str}`")
+        if ps_sum.get("by_action"):
+            acts_str = ", ".join(
+                f"{_sanitize_report_str(k)}={v}" for k, v in sorted(ps_sum["by_action"].items())
+            )
+            lines.append(f"- **By Recommended Action:** `{acts_str}`")
+        lines.append("")
+
+    tel_sources = [
+        cleaned
+        for src in (dq.get("telemetry_sources") or [])
+        if (cleaned := _sanitize_report_str(src))
+    ]
+    mk_counts = dq.get("measurement_kind_counts") or {}
+    dup_sess = int(dq.get("duplicate_session_ids_detected") or 0)
+    if tel_sources or mk_counts or dup_sess > 0:
+        lines.append("## Telemetry Provenance")
+        lines.append("")
+        if tel_sources:
+            lines.append(f"- **Sources:** `{', '.join(tel_sources)}`")
+        if mk_counts:
+            mk_str = ", ".join(f"{k}={v}" for k, v in sorted(mk_counts.items()))
+            lines.append(f"- **Measurement Kinds:** `{mk_str}`")
+        if dup_sess > 0:
+            lines.append(
+                f"- **Duplicate Session IDs Detected (non-destructive):** `{dup_sess}` distinct `run_id`(s) shared `(engine, session_id/conversation_id)`"
+            )
+        lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
 
