@@ -5694,6 +5694,1118 @@ class TestInvestigatorRole(unittest.TestCase):
         self.assertIn("engine", tmpl["investigator"])
 
 
+class TestIssue22Phase1TelemetryShadowAndAntiLoop(unittest.TestCase):
+    def _run_cli_json(self, argv: list[str]) -> tuple[int, dict, str]:
+        import contextlib
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            rc = orchestrator.main(argv)
+        return rc, json.loads(stdout_buf.getvalue()), stderr_buf.getvalue()
+
+    def test_constants_and_cli_flags_dry_run_and_omission(self) -> None:
+        from core import eval_report
+
+        self.assertEqual(
+            orchestrator.MEASUREMENT_KINDS,
+            ("measured", "estimated", "inferred", "unknown"),
+        )
+        self.assertEqual(eval_report.MEASUREMENT_KINDS, orchestrator.MEASUREMENT_KINDS)
+        expected_reasons = (
+            "impl_revision",
+            "user_scope_change",
+            "network_error",
+            "tool_error",
+            "quota_limit",
+            "unknown",
+        )
+        self.assertEqual(orchestrator.RETRY_REASONS, expected_reasons)
+        self.assertEqual(eval_report.RETRY_REASONS, expected_reasons)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "prompt.txt"
+            prompt.write_text("Fix typo in README label.", encoding="utf-8")
+            out_dir = root / "out"
+            ledger = root / "ledger.jsonl"
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "workers": [
+                            {
+                                "name": "shard_a",
+                                "prompt": "Update alpha helper text.",
+                                "owned_files": ["alpha.py"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Default dry-run omits unset optional Phase 1 keys for backward compatibility.
+            rc_def, plan_def, _ = self._run_cli_json(
+                [
+                    "builder",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(out_dir),
+                    "--workdir", str(root),
+                    "--engine", "claude",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_def, 0)
+            for key in (
+                "telemetry_source",
+                "measurement_kind",
+                "external_observer_id",
+                "retry_reason",
+                "resume_from_cycle_id",
+                "paused_at",
+                "resumed_at",
+                "shadow_recommendation",
+                "loop_signal",
+            ):
+                self.assertNotIn(key, plan_def)
+
+            # Explicit flags persist on builder, reviewer, investigator, parallel-builders, and cycle record.
+            common_flags = [
+                "--cycle-id", "cyc_p1_2",
+                "--telemetry-source", "external-observer",
+                "--measurement-kind", "estimated",
+                "--external-observer-id", "obs_42",
+                "--retry-reason", "network_error",
+                "--resume-from-cycle-id", "cyc_p1_1",
+                "--paused-at", "2027-01-02T10:00:00Z",
+                "--resumed-at", "2027-01-02T10:30:00Z",
+            ]
+            rc_b, plan_b, _ = self._run_cli_json(
+                [
+                    "builder",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(out_dir),
+                    "--workdir", str(root),
+                    "--engine", "claude",
+                    *common_flags,
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertEqual(plan_b["telemetry_source"], "external-observer")
+            self.assertEqual(plan_b["measurement_kind"], "estimated")
+            self.assertEqual(plan_b["external_observer_id"], "obs_42")
+            self.assertEqual(plan_b["retry_reason"], "network_error")
+            self.assertEqual(plan_b["resume_from_cycle_id"], "cyc_p1_1")
+            self.assertEqual(plan_b["paused_at"], "2027-01-02T10:00:00Z")
+            self.assertEqual(plan_b["resumed_at"], "2027-01-02T10:30:00Z")
+
+            rc_r, plan_r, _ = self._run_cli_json(
+                [
+                    "reviewer",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(out_dir),
+                    "--workdir", str(root),
+                    "--pass", "binary",
+                    "--engine", "codex",
+                    *common_flags,
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_r, 0)
+            self.assertEqual(plan_r["retry_reason"], "network_error")
+            self.assertEqual(plan_r["resume_from_cycle_id"], "cyc_p1_1")
+
+            rc_i, plan_i, _ = self._run_cli_json(
+                [
+                    "investigator",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(out_dir),
+                    "--workdir", str(root),
+                    "--engine", "codex",
+                    *common_flags,
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_i, 0)
+            self.assertEqual(plan_i["external_observer_id"], "obs_42")
+            self.assertEqual(plan_i["paused_at"], "2027-01-02T10:00:00Z")
+
+            rc_pb, plan_pb, _ = self._run_cli_json(
+                [
+                    "parallel-builders",
+                    "--manifest", str(manifest),
+                    "--out-dir", str(out_dir / "pb"),
+                    "--workdir", str(root),
+                    *common_flags,
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_pb, 0)
+            self.assertEqual(plan_pb["workers"][0]["telemetry_source"], "external-observer")
+            self.assertEqual(plan_pb["workers"][0]["measurement_kind"], "estimated")
+            self.assertEqual(plan_pb["workers"][0]["retry_reason"], "network_error")
+            self.assertEqual(plan_pb["workers"][0]["resume_from_cycle_id"], "cyc_p1_1")
+
+            rc_cyc, rec_cyc, _ = self._run_cli_json(
+                [
+                    "cycle", "record",
+                    "--ledger", str(ledger),
+                    "--acceptance", "accepted",
+                    *common_flags,
+                ]
+            )
+            self.assertEqual(rc_cyc, 0)
+            self.assertEqual(rec_cyc["telemetry_source"], "external-observer")
+            self.assertEqual(rec_cyc["measurement_kind"], "estimated")
+            self.assertEqual(rec_cyc["external_observer_id"], "obs_42")
+            self.assertEqual(rec_cyc["retry_reason"], "network_error")
+            self.assertEqual(rec_cyc["resume_from_cycle_id"], "cyc_p1_1")
+            self.assertEqual(rec_cyc["paused_at"], "2027-01-02T10:00:00Z")
+            self.assertEqual(rec_cyc["resumed_at"], "2027-01-02T10:30:00Z")
+
+    def test_session_id_promotion_across_parsers(self) -> None:
+        claude_raw = (
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-test", "session_id": "csess_1"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2, "result": "ok", "session_id": "csess_2"}) + "\n"
+        ).encode("utf-8")
+        c_parsed = orchestrator.parse_claude_stream(claude_raw)
+        self.assertEqual(c_parsed["session_id"], "csess_2")
+        self.assertEqual(c_parsed["init"]["session_id"], "csess_1")
+        self.assertEqual(c_parsed["result"]["session_id"], "csess_2")
+
+        agy_raw = (
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": "conv_abc", "response": "done", "usage": {"total_tokens": 55}}}) + "\n"
+        ).encode("utf-8")
+        a_parsed = orchestrator.parse_agy_stream(agy_raw)
+        self.assertEqual(a_parsed["conversation_id"], "conv_abc")
+
+        omp_raw = (
+            json.dumps({"type": "session", "id": "omp_sess_9", "cwd": "."}) + "\n"
+            + json.dumps({"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}], "stopReason": "stop"}}) + "\n"
+        ).encode("utf-8")
+        o_parsed = orchestrator.parse_omp_stream(omp_raw)
+        self.assertEqual(o_parsed["session_id"], "omp_sess_9")
+
+    def test_detect_network_error_and_eval_separation(self) -> None:
+        from core import eval_report
+
+        for sample in (
+            "connect ECONNREFUSED 127.0.0.1:443",
+            "read ECONNRESET",
+            "upstream connect error or disconnect/reset before headers",
+            "HTTP 503 Service Unavailable retry in 30 seconds",
+            "temporary failure in name resolution",
+            "TLS handshake timeout",
+            "504 Gateway Timeout",
+        ):
+            det = orchestrator.detect_network_error(sample)
+            self.assertEqual(det.get("error_kind"), "network_error", f"Missed network error: {sample!r}")
+
+        self.assertEqual(orchestrator.detect_network_error("all checks passed cleanly"), {})
+
+        # parse_codex_log chains quota -> content_filter -> network_error
+        codex_net = orchestrator.parse_codex_log(b"Error: 502 Bad Gateway from upstream\n")
+        self.assertTrue(codex_net["is_error"])
+        self.assertEqual(codex_net["error_info"]["error_kind"], "network_error")
+
+        codex_quota = orchestrator.parse_codex_log(b"rate limit exceeded; 503 Service Unavailable\n")
+        self.assertEqual(codex_quota["error_info"]["error_kind"], "quota_exceeded")
+
+        self.assertIn("blocked_network", eval_report.ACCEPTANCE_STATUSES)
+        self.assertIn("blocked_network", eval_report.BLOCKED_STATUSES)
+        self.assertEqual(eval_report._BLOCKER_BY_STATUS["blocked_network"], "network_error")
+        self.assertNotIn("network_error", eval_report._TOOL_ERROR_KINDS)
+        self.assertEqual(
+            eval_report.classify_run_outcome({"status": "blocked_network", "error_kind": "network_error"}),
+            ("blocked", "blocked_network", "network_error"),
+        )
+        self.assertEqual(
+            eval_report.classify_run_outcome({"status": "failed", "error_kind": "network_error"}),
+            ("blocked", "blocked_network", "network_error"),
+        )
+
+    def test_load_ledger_records_session_dedup_diagnostics(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            rows = [
+                {"run_id": "r1", "cycle_id": "c1", "role": "builder", "engine": "claude", "session_id": "s_shared", "measurement_kind": "measured", "telemetry_source": "triad", "rc": 0, "status": "completed"},
+                {"run_id": "r1", "cycle_id": "c1", "role": "builder", "engine": "claude", "session_id": "s_shared", "measurement_kind": "measured", "telemetry_source": "triad", "rc": 0, "status": "completed"},
+                {"run_id": "r2", "cycle_id": "c1", "role": "builder", "engine": "claude", "session_id": "s_shared", "measurement_kind": "estimated", "telemetry_source": "external", "rc": 0, "status": "completed"},
+                {"run_id": "r3", "cycle_id": "c2", "role": "builder", "engine": "agy", "conversation_id": "conv_1", "measurement_kind": "inferred", "telemetry_source": "triad", "rc": 0, "status": "completed"},
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            loaded = eval_report.load_ledger_records([lp])
+            self.assertEqual(len(loaded["runs"]), 3)
+            self.assertEqual(loaded["duplicate_run_ids_skipped"], 1)
+            self.assertEqual(loaded["duplicate_session_ids_detected"], 2)
+            self.assertEqual(loaded["measurement_kind_counts"], {"measured": 1, "estimated": 1, "inferred": 1})
+            self.assertEqual(loaded["telemetry_sources"], ["external", "triad"])
+
+            report = eval_report.build_evaluation_report([lp])
+            self.assertEqual(report["data_quality"]["duplicate_session_ids_detected"], 2)
+            self.assertEqual(report["data_quality"]["telemetry_sources"], ["external", "triad"])
+
+    def test_retry_reason_breakdown_and_resume_lineage_without_double_counting(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            records = [
+                # Cycle 1: network error -> inferred network_error retry (quota_exceeded) -> inferred quota_limit retry -> impl_revision retry -> user_scope_change retry
+                {"run_id": "c1_b1", "cycle_id": "c1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 10.0, "tokens": 1000, "api_equivalent_cost_usd": 0.10, "status": "blocked_network", "error_kind": "network_error", "rc": 1, "is_error": True},
+                {"run_id": "c1_b2", "cycle_id": "c1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 20.0, "tokens": 2000, "api_equivalent_cost_usd": 0.20, "status": "blocked_quota", "error_kind": "quota_exceeded", "rc": 1, "is_error": True},
+                {"run_id": "c1_b2b", "cycle_id": "c1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 0.0, "tokens": 0, "api_equivalent_cost_usd": 0.0, "status": "failed", "rc": 1, "is_error": True},
+                {"run_id": "c1_b3", "cycle_id": "c1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 30.0, "tokens": 3000, "api_equivalent_cost_usd": 0.30, "retry_reason": "impl_revision", "status": "completed", "rc": 0},
+                {"run_id": "c1_b4", "cycle_id": "c1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 40.0, "tokens": 4000, "api_equivalent_cost_usd": 0.40, "retry_reason": "user_scope_change", "status": "completed", "rc": 0},
+                eval_report.build_cycle_outcome_record(cycle_id="c1", acceptance="blocked_quota"),
+                # Cycle 2: resumed from c1
+                {"run_id": "c2_b1", "cycle_id": "c2", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 50.0, "tokens": 5000, "api_equivalent_cost_usd": 0.50, "resume_from_cycle_id": "c1", "paused_at": "2027-01-02T11:00:00Z", "resumed_at": "2027-01-02T16:00:00Z", "status": "completed", "rc": 0},
+                {"run_id": "c2_b2", "cycle_id": "c2", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 5.0, "tokens": 500, "api_equivalent_cost_usd": 0.05, "status": "completed", "rc": 0},
+                eval_report.build_cycle_outcome_record(cycle_id="c2", acceptance="accepted", resume_from_cycle_id="c1"),
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            rr = report["retry_reason_summary"]
+            self.assertEqual(rr["impl_revision"], 1)
+            self.assertEqual(rr["non_impl_retries"], 3)
+            self.assertEqual(rr["non_impl_breakdown"]["network_error"], 1)
+            self.assertEqual(rr["non_impl_breakdown"]["quota_limit"], 1)
+            self.assertEqual(rr["non_impl_breakdown"]["user_scope_change"], 1)
+            self.assertEqual(rr["unknown"], 1)
+
+            # Base summary totals do NOT double-count resumed cycles.
+            self.assertEqual(report["summary"]["total_cycles"], 2)
+            self.assertAlmostEqual(report["summary"]["total_duration_sec"], 155.0, places=2)
+            self.assertEqual(report["cost_accounting"]["tokens_total"], 15500)
+
+            chains = report["resume_lineage_summary"]
+            self.assertEqual(len(chains), 1)
+            self.assertEqual(chains[0]["chain_cycle_ids"], ["c1", "c2"])
+            self.assertAlmostEqual(chains[0]["total_duration_sec"], 155.0, places=2)
+            self.assertEqual(chains[0]["total_tokens"], 15500)
+            self.assertAlmostEqual(chains[0]["api_equivalent_cost_usd"], 1.55, places=4)
+
+    def test_policy_shadow_rules_and_zero_prompt_bloat(self) -> None:
+        # Rule 1: inapplicable visual pass
+        r1 = orchestrator.evaluate_policy_shadow(
+            role="reviewer-visual",
+            pass_kind="visual",
+            workflow={"visual_pass_applicable": False},
+        )
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(r1[0]["recommended_action"], "skip_visual_pass")
+        self.assertFalse(r1[0]["applied"])
+
+        # Rule 2: mechanical_low in autonomous guidance_mode
+        r2 = orchestrator.evaluate_policy_shadow(
+            role="builder",
+            guidance_mode="autonomous",
+            effort_decision={"mechanical_low": True},
+        )
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(r2[0]["recommended_action"], 'guidance_mode="directed"')
+        self.assertFalse(r2[0]["applied"])
+        # No recommendation when already directed
+        self.assertEqual(
+            orchestrator.evaluate_policy_shadow(
+                role="builder",
+                guidance_mode="directed",
+                effort_decision={"mechanical_low": True},
+            ),
+            [],
+        )
+
+        # Rule 3: loop detected
+        r3 = orchestrator.evaluate_policy_shadow(
+            role="builder",
+            guidance_mode="directed",
+            loop_signal={"loop_detected": True, "consecutive_same_error": 2, "repeated_error_kind": "network_error"},
+        )
+        self.assertEqual(len(r3), 1)
+        self.assertEqual(r3[0]["recommended_action"], "pause_and_inspect_loop")
+        self.assertFalse(r3[0]["applied"])
+
+        # Dry-run with --policy-shadow does NOT alter model/effort/command/guidance_mode
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "mech.txt"
+            original_prompt = "Rename unused helper constant and fix typo."
+            prompt.write_text(original_prompt, encoding="utf-8")
+            rc_off, plan_off, _ = self._run_cli_json(
+                [
+                    "builder",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(root / "out1"),
+                    "--workdir", str(root),
+                    "--engine", "claude",
+                    "--dry-run",
+                ]
+            )
+            rc_on, plan_on, _ = self._run_cli_json(
+                [
+                    "builder",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(root / "out2"),
+                    "--workdir", str(root),
+                    "--engine", "claude",
+                    "--policy-shadow",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_off, 0)
+            self.assertEqual(rc_on, 0)
+            self.assertEqual(plan_off["model"], plan_on["model"])
+            self.assertEqual(plan_off["effort"], plan_on["effort"])
+            self.assertEqual(plan_off["guidance_mode"], plan_on["guidance_mode"])
+            self.assertEqual(plan_off["command"], plan_on["command"])
+            self.assertEqual(prompt.read_text(encoding="utf-8"), original_prompt)
+            self.assertNotIn("shadow_recommendation", plan_off)
+            self.assertEqual(plan_on["shadow_recommendation"][0]["recommended_action"], 'guidance_mode="directed"')
+
+    def test_inspect_cycle_loop_signals_advisory_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            records = [
+                {"run_id": "a1", "cycle_id": "c_loop", "role": "builder", "status": "failed", "error_kind": "network_error", "rc": 1},
+                {"run_id": "a2", "cycle_id": "c_loop", "role": "builder", "status": "completed", "rc": 0},
+                {"run_id": "a3", "cycle_id": "c_loop", "role": "builder", "status": "blocked_network", "error_kind": "network_error", "rc": 1},
+                {"record_type": "cycle_outcome", "cycle_id": "c_loop", "acceptance": "incomplete"},
+                {"run_id": "a4", "cycle_id": "c_loop", "role": "builder", "status": "blocked_network", "error_kind": "network_error", "rc": 1},
+                {"run_id": "b1", "cycle_id": "c_other", "role": "builder", "status": "failed", "error_kind": "quota_exceeded", "rc": 1},
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            sig = orchestrator.inspect_cycle_loop_signals(lp, cycle_id="c_loop", role_key="builder", threshold=2)
+            self.assertTrue(sig["loop_detected"])
+            self.assertEqual(sig["consecutive_same_error"], 2)
+            self.assertEqual(sig["repeated_error_kind"], "network_error")
+            self.assertIn("LOOP_ADVISORY", sig["advisory"])
+
+            other = orchestrator.inspect_cycle_loop_signals(lp, cycle_id="c_other", role_key="builder", threshold=2)
+            self.assertFalse(other["loop_detected"])
+            self.assertEqual(other["consecutive_same_error"], 1)
+
+            # Advisory does NOT block dry-run (exit code remains 0)
+            prompt = pathlib.Path(td) / "p.txt"
+            prompt.write_text("Fix typo.", encoding="utf-8")
+            rc, plan, err_txt = self._run_cli_json(
+                [
+                    "builder",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(pathlib.Path(td) / "out"),
+                    "--workdir", td,
+                    "--engine", "claude",
+                    "--cycle-id", "c_loop",
+                    "--ledger", str(lp),
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("LOOP_ADVISORY", err_txt)
+            self.assertTrue(plan["loop_signal"]["loop_detected"])
+
+    def test_conditional_markdown_rendering(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            legacy_lp = pathlib.Path(td) / "legacy.jsonl"
+            legacy_lp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"run_id": "l1", "cycle_id": "cl1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 5.0, "status": "completed", "rc": 0}),
+                        json.dumps(eval_report.build_cycle_outcome_record(cycle_id="cl1", acceptance="accepted")),
+                    ]
+                ) + "\n",
+                encoding="utf-8",
+            )
+            legacy_md = eval_report.render_markdown_report(eval_report.build_evaluation_report([legacy_lp]))
+            for heading in ("## Retry Reasons", "## Resume Lineage", "## Policy Shadow Summary", "## Telemetry Provenance"):
+                self.assertNotIn(heading, legacy_md)
+
+            rich_lp = pathlib.Path(td) / "rich.jsonl"
+            rich_lp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"run_id": "x1", "cycle_id": "cr1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 5.0, "telemetry_source": "triad", "measurement_kind": "measured", "session_id": "dup_s", "status": "completed", "rc": 0}),
+                        json.dumps({"run_id": "x2", "cycle_id": "cr2", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 7.0, "retry_reason": "impl_revision", "resume_from_cycle_id": "cr1", "session_id": "dup_s", "shadow_recommendation": [{"rule": "skip_inapplicable_visual_pass", "recommended_action": "skip_visual_pass", "actual_action": "run_visual_pass", "reason": "no UI", "applied": False}], "status": "completed", "rc": 0}),
+                        json.dumps(eval_report.build_cycle_outcome_record(cycle_id="cr2", acceptance="accepted")),
+                    ]
+                ) + "\n",
+                encoding="utf-8",
+            )
+            rich_md = eval_report.render_markdown_report(eval_report.build_evaluation_report([rich_lp]))
+            for heading in ("## Retry Reasons", "## Resume Lineage", "## Policy Shadow Summary", "## Telemetry Provenance"):
+                self.assertIn(heading, rich_md)
+
+    def test_agy_builder_ephemeral_settings_allow_command(self) -> None:
+        self.assertEqual(
+            orchestrator.build_agy_builder_settings(),
+            {"permissions": {"allow": ["command(*)"]}},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "p.txt"
+            prompt.write_text("Add unit test.", encoding="utf-8")
+            rc, plan, _ = self._run_cli_json(
+                [
+                    "builder",
+                    "--prompt", str(prompt),
+                    "--out-dir", str(root / "out"),
+                    "--workdir", str(root),
+                    "--engine", "agy",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(plan["builder_settings"], {"permissions": {"allow": ["command(*)"]}})
+            self.assertIn("--settings", plan["command"])
+            self.assertIn("--mode", plan["command"])
+            self.assertEqual(plan["command"][plan["command"].index("--mode") + 1], "accept-edits")
+            self.assertIn("--sandbox", plan["command"])
+
+    def test_eval_report_privacy_scrubbing_and_shadow_allowlist(self) -> None:
+        from core import eval_report
+
+        win_path = "C:\\" + "SyntheticHost\\WorkRepo\\secret.txt"
+        posix_path = "/home/synthetic_user/private_repo/token.txt"
+        prompt_sentinel = "SYNTHETIC_RAW_PROMPT_MUST_NOT_LEAK"
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            records = [
+                {
+                    "run_id": "priv_1",
+                    "cycle_id": "c_priv",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 3.0,
+                    "telemetry_source": f"observer@{win_path}",
+                    "external_observer_id": f"obs_{posix_path}",
+                    "shadow_recommendation": [
+                        {
+                            "rule": "directed_for_mechanical_low",
+                            "recommended_action": f'guidance_mode="directed" ({posix_path})',
+                            "actual_action": 'guidance_mode="autonomous"',
+                            "reason": f"saw {win_path} and {posix_path}",
+                            "applied": False,
+                            "role": "builder",
+                            "run_id": "priv_1",
+                            "cycle_id": "c_priv",
+                            "raw_prompt": prompt_sentinel,
+                            "extra_secret_field": "DROP_ME",
+                        }
+                    ],
+                    "status": "completed",
+                    "rc": 0,
+                },
+                eval_report.build_cycle_outcome_record(cycle_id="c_priv", acceptance="accepted"),
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            json_text = json.dumps(report)
+            md_text = eval_report.render_markdown_report(report)
+
+            # JSON scrubbing & allowlist
+            self.assertNotIn(prompt_sentinel, json_text)
+            self.assertNotIn("raw_prompt", json_text)
+            self.assertNotIn("extra_secret_field", json_text)
+            self.assertNotIn("DROP_ME", json_text)
+            self.assertNotIn("SyntheticHost", json_text)
+            self.assertNotIn(posix_path, json_text)
+            sr = report["cycles"][0]["shadow_recommendations"][0]
+            self.assertEqual(sr["rule"], "directed_for_mechanical_low")
+            self.assertFalse(sr["applied"])
+            self.assertIn("<redacted-path>", sr["reason"])
+            self.assertIn("<redacted-path>", report["cycles"][0]["telemetry_provenance"]["telemetry_source"])
+            self.assertIn("<redacted-path>", report["cycles"][0]["telemetry_provenance"]["external_observer_id"])
+            self.assertIn("<redacted-path>", report["data_quality"]["telemetry_sources"][0])
+
+            # Markdown scrubbing (also guard direct render of unsanitized metadata)
+            self.assertNotIn("SyntheticHost", md_text)
+            self.assertNotIn(posix_path, md_text)
+            self.assertNotIn(prompt_sentinel, md_text)
+            dirty_report = json.loads(json_text)
+            dirty_report["data_quality"]["telemetry_sources"] = [f"direct:{win_path}", f"direct:{posix_path}"]
+            dirty_md = eval_report.render_markdown_report(dirty_report)
+            self.assertNotIn("SyntheticHost", dirty_md)
+            self.assertNotIn(posix_path, dirty_md)
+            self.assertIn("<redacted-path>", dirty_md)
+
+    def test_network_error_no_false_positive_on_successful_codex_and_cli_runs(self) -> None:
+        # Transport phrases require failure context
+        self.assertEqual(orchestrator.detect_network_error("TLS handshake succeeded."), {})
+        self.assertEqual(orchestrator.detect_network_error("SSL handshake completed."), {})
+        self.assertEqual(orchestrator.detect_network_error("TLS handshake failed")["error_kind"], "network_error")
+        self.assertEqual(orchestrator.detect_network_error("SSL handshake timed out")["error_kind"], "network_error")
+
+        # Successful Codex output mentioning TLS handshake succeeded / ECONNREFUSED preserves final_text
+        for msg in (
+            "PASS. TLS handshake succeeded.",
+            "PASS. Verified retry handling for ECONNREFUSED and 503 Service Unavailable.",
+        ):
+            raw = f"codex\n{msg}\ntokens used 123\n".encode("utf-8")
+            parsed = orchestrator.parse_codex_log(raw)
+            self.assertFalse(parsed["is_error"], f"False error on {msg!r}: {parsed}")
+            self.assertEqual(parsed["error_info"], {})
+            self.assertEqual(parsed["final_text"], msg)
+
+        # Failed Codex output still classifies real network error and clears final_text
+        failed_raw = b"codex\npartial output\nTLS handshake failed\n"
+        parsed_fail = orchestrator.parse_codex_log(failed_raw, run_failed=True)
+        self.assertTrue(parsed_fail["is_error"])
+        self.assertEqual(parsed_fail["error_info"]["error_kind"], "network_error")
+        self.assertEqual(parsed_fail["final_text"], "")
+
+        # End-to-end builder/reviewer/investigator with mocked rc=0 Codex output mentioning ECONNREFUSED
+        codex_ok = b"codex\nPASS. TLS handshake succeeded; ECONNREFUSED test passed.\ntokens used 123\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "p.txt"
+            prompt.write_text("Verify TLS check.", encoding="utf-8")
+            fake_proc = subprocess.CompletedProcess(args=["codex"], returncode=0, stdout=codex_ok)
+            env_patch = {
+                "TRIAD_LOCK_DIR": str(root / "locks"),
+                "TRIAD_CODEX_WSL_DISTRO": "",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                orchestrator, "resolve_executable", return_value="codex"
+            ), mock.patch.object(orchestrator.subprocess, "run", return_value=fake_proc):
+                rc_b, out_b, _ = self._run_cli_json(
+                    [
+                        "builder",
+                        "--prompt", str(prompt),
+                        "--out-dir", str(root / "out_b"),
+                        "--workdir", str(root),
+                        "--engine", "codex",
+                    ]
+                )
+                rc_r, out_r, _ = self._run_cli_json(
+                    [
+                        "reviewer",
+                        "--prompt", str(prompt),
+                        "--out-dir", str(root / "out_r"),
+                        "--workdir", str(root),
+                        "--pass", "binary",
+                        "--engine", "codex",
+                    ]
+                )
+                rc_i, out_i, _ = self._run_cli_json(
+                    [
+                        "investigator",
+                        "--prompt", str(prompt),
+                        "--out-dir", str(root / "out_i"),
+                        "--workdir", str(root),
+                        "--engine", "codex",
+                    ]
+                )
+            for label, rc, out in (("builder", rc_b, out_b), ("reviewer", rc_r, out_r), ("investigator", rc_i, out_i)):
+                self.assertEqual(rc, 0, f"{label} falsely failed: {out}")
+                self.assertFalse(out["is_error"], f"{label} is_error=True: {out}")
+                self.assertIsNone(out.get("error_kind"), f"{label} error_kind set: {out}")
+                self.assertEqual(out["status"], "completed")
+
+    def test_inspect_cycle_loop_signals_permission_error_and_missing_cycle_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            records = [
+                {"run_id": "x1", "cycle_id": "cyc_a", "role": "builder", "status": "failed", "error_kind": "network_error", "rc": 1},
+                {"run_id": "x2", "cycle_id": "cyc_b", "role": "builder", "status": "failed", "error_kind": "network_error", "rc": 1},
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            # P2-1: empty/None cycle_id skips cross-cycle loop detection
+            for empty_cid in (None, "", "   "):
+                sig = orchestrator.inspect_cycle_loop_signals(lp, cycle_id=empty_cid, role_key="builder", threshold=2)
+                self.assertFalse(sig["loop_detected"])
+                self.assertEqual(sig["consecutive_same_error"], 0)
+                self.assertIsNone(sig["repeated_error_kind"])
+                self.assertIsNone(sig["advisory"])
+
+            # P1-2: PermissionError returns inactive advisory signal without raising
+            with mock.patch.object(pathlib.Path, "read_text", side_effect=PermissionError("access denied")):
+                sig_err = orchestrator.inspect_cycle_loop_signals(lp, cycle_id="cyc_a", role_key="builder", threshold=2)
+            self.assertFalse(sig_err["loop_detected"])
+            self.assertEqual(sig_err["consecutive_same_error"], 0)
+            self.assertIsNone(sig_err["repeated_error_kind"])
+            self.assertIsNone(sig_err["advisory"])
+            self.assertIn("access denied", sig_err["inspect_error"])
+
+    def test_retry_reason_no_double_counting_single_attempt_resume(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger.jsonl"
+            records = [
+                # Both run and cycle outcome tagged quota_limit for the same single logical retry
+                {
+                    "run_id": "rr_b1",
+                    "cycle_id": "c_rr1",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 8.0,
+                    "retry_reason": "quota_limit",
+                    "status": "completed",
+                    "rc": 0,
+                },
+                eval_report.build_cycle_outcome_record(
+                    cycle_id="c_rr1",
+                    acceptance="accepted",
+                    retry_reason="quota_limit",
+                ),
+                # Cycle with outcome-level tag only should still be counted once
+                {
+                    "run_id": "rr_b2",
+                    "cycle_id": "c_rr2",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 5.0,
+                    "status": "completed",
+                    "rc": 0,
+                },
+                eval_report.build_cycle_outcome_record(
+                    cycle_id="c_rr2",
+                    acceptance="accepted",
+                    retry_reason="network_error",
+                ),
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            rr = report["retry_reason_summary"]
+            self.assertEqual(rr["non_impl_retries"], 2)
+            self.assertEqual(rr["non_impl_breakdown"]["quota_limit"], 1)
+            self.assertEqual(rr["non_impl_breakdown"]["network_error"], 1)
+
+    def test_agy_builder_settings_cleanup_and_absolute_path(self) -> None:
+        agy_ok_stream = (
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok", "usage": {"total_tokens": 12}}}) + "\n"
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prompt = root / "p.txt"
+            prompt.write_text("Add test.", encoding="utf-8")
+            env_patch = {
+                "TRIAD_LOCK_DIR": str(root / "locks"),
+                "TRIAD_AGY_WSL_DISTRO": "",
+            }
+
+            # P1-5: native AGY settings path is absolute even when --out-dir is relative
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(str(root))
+                with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                    orchestrator, "resolve_executable", return_value="agy"
+                ):
+                    rc_rel, plan_rel, _ = self._run_cli_json(
+                        [
+                            "builder",
+                            "--prompt", str(prompt),
+                            "--out-dir", "rel_out",
+                            "--workdir", str(root),
+                            "--engine", "agy",
+                            "--dry-run",
+                        ]
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc_rel, 0)
+            rel_settings_arg = plan_rel["command"][plan_rel["command"].index("--settings") + 1]
+            self.assertTrue(pathlib.Path(rel_settings_arg).is_absolute(), f"Expected absolute path, got {rel_settings_arg!r}")
+
+            # P1-4: generated AGY settings cleaned up on success, failure, and exception
+            for case, side_effect in (
+                ("success", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=agy_ok_stream)),
+                ("failure", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout=b"boom")),
+                ("exception", RuntimeError("simulated crash")),
+            ):
+                seen_path: list[pathlib.Path] = []
+
+                def _mock_run(cmd, *a, _se=side_effect, _seen=seen_path, **kw):
+                    sp = pathlib.Path(cmd[cmd.index("--settings") + 1])
+                    _seen.append(sp)
+                    self.assertTrue(sp.exists(), f"Generated settings missing during {case}")
+                    if isinstance(_se, Exception):
+                        raise _se
+                    return _se(cmd, *a, **kw)
+
+                with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                    orchestrator, "resolve_executable", return_value="agy"
+                ), mock.patch.object(orchestrator.subprocess, "run", side_effect=_mock_run):
+                    if isinstance(side_effect, Exception):
+                        with self.assertRaises(RuntimeError):
+                            self._run_cli_json(
+                                [
+                                    "builder",
+                                    "--prompt", str(prompt),
+                                    "--out-dir", str(root / f"out_{case}"),
+                                    "--workdir", str(root),
+                                    "--engine", "agy",
+                                ]
+                            )
+                    else:
+                        self._run_cli_json(
+                            [
+                                "builder",
+                                "--prompt", str(prompt),
+                                "--out-dir", str(root / f"out_{case}"),
+                                "--workdir", str(root),
+                                "--engine", "agy",
+                            ]
+                        )
+                self.assertEqual(len(seen_path), 1)
+                self.assertFalse(seen_path[0].exists(), f"Generated settings persisted after {case}: {seen_path[0]}")
+
+            # Explicit builder.agy_settings must be preserved
+            explicit_settings = root / "explicit_agy.json"
+            explicit_settings.write_text('{"permissions":{"allow":["command(*)"]}}\n', encoding="utf-8")
+            profile_path = root / "profile.json"
+            profile_path.write_text(
+                json.dumps({"builder": {"engine": "agy", "agy_settings": str(explicit_settings)}}),
+                encoding="utf-8",
+            )
+            fake_proc = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout=agy_ok_stream)
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                orchestrator, "resolve_executable", return_value="agy"
+            ), mock.patch.object(orchestrator.subprocess, "run", return_value=fake_proc):
+                rc_exp, _, _ = self._run_cli_json(
+                    [
+                        "builder",
+                        "--profile", str(profile_path),
+                        "--prompt", str(prompt),
+                        "--out-dir", str(root / "out_explicit"),
+                        "--workdir", str(root),
+                        "--engine", "agy",
+                    ]
+                )
+            self.assertEqual(rc_exp, 0)
+            self.assertTrue(explicit_settings.exists())
+
+    def test_resume_lineage_cyclic_component_dedup(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            # Standalone 2-node cycle A <-> B emits exactly once with canonical start
+            lp_cycle = pathlib.Path(td) / "cycle_only.jsonl"
+            lp_cycle.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"run_id": "a1", "cycle_id": "cyc_a", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 2.0, "resume_from_cycle_id": "cyc_b", "status": "completed", "rc": 0}),
+                        json.dumps({"run_id": "b1", "cycle_id": "cyc_b", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 3.0, "resume_from_cycle_id": "cyc_a", "status": "completed", "rc": 0}),
+                    ]
+                ) + "\n",
+                encoding="utf-8",
+            )
+            rep_cycle = eval_report.build_evaluation_report([lp_cycle])
+            self.assertEqual(len(rep_cycle["resume_lineage_summary"]), 1)
+            self.assertEqual(rep_cycle["resume_lineage_summary"][0]["chain_cycle_ids"], ["cyc_a", "cyc_b"])
+
+            # Rooted chain R1 -> R2 alongside 2-node cycle A <-> B emits BOTH exactly once
+            lp_mixed = pathlib.Path(td) / "mixed.jsonl"
+            lp_mixed.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"run_id": "r1", "cycle_id": "r1", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 1.0, "status": "completed", "rc": 0}),
+                        json.dumps({"run_id": "r2", "cycle_id": "r2", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 2.0, "resume_from_cycle_id": "r1", "status": "completed", "rc": 0}),
+                        json.dumps({"run_id": "a1", "cycle_id": "cyc_a", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 3.0, "resume_from_cycle_id": "cyc_b", "status": "completed", "rc": 0}),
+                        json.dumps({"run_id": "b1", "cycle_id": "cyc_b", "role": "builder", "engine": "claude", "model": "m1", "effort": "low", "duration_sec": 4.0, "resume_from_cycle_id": "cyc_a", "status": "completed", "rc": 0}),
+                    ]
+                ) + "\n",
+                encoding="utf-8",
+            )
+            rep_mixed = eval_report.build_evaluation_report([lp_mixed])
+            chains = [ch["chain_cycle_ids"] for ch in rep_mixed["resume_lineage_summary"]]
+            self.assertEqual(chains, [["r1", "r2"], ["cyc_a", "cyc_b"]])
+
+    def test_unlinked_shadow_recommendations_aggregated(self) -> None:
+        from core import eval_report
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "unlinked_shadow.jsonl"
+            records = [
+                {
+                    "run_id": "u_sr_1",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 4.0,
+                    "shadow_recommendation": [
+                        {
+                            "rule": "directed_for_mechanical_low",
+                            "recommended_action": 'guidance_mode="directed"',
+                            "actual_action": 'guidance_mode="autonomous"',
+                            "reason": "mechanical_low in autonomous mode",
+                            "applied": False,
+                        }
+                    ],
+                    "status": "completed",
+                    "rc": 0,
+                }
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            ps = report["policy_shadow_summary"]
+            self.assertEqual(ps["total_recommendations"], 1)
+            self.assertEqual(ps["cycles_with_recommendations"], 0)
+            self.assertEqual(ps["by_rule"], {"directed_for_mechanical_low": 1})
+            md = eval_report.render_markdown_report(report)
+            self.assertIn("## Policy Shadow Summary", md)
+
+    def test_eval_report_privacy_scrubs_spaced_paths_and_rejects_non_string_or_non_bool(self) -> None:
+        from core import eval_report
+
+        win_spaced = "D:\\" + "My Files\\PRIVATE_NAME\\log.txt"
+        unix_spaced = "/Users/Jane Doe/PRIVATE_NAME/log.txt"
+        mnt_spaced = "/mnt/d/My Files/PRIVATE_NAME/log.txt"
+        prompt_sentinel = "PROMPT_SENTINEL"
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger_p01.jsonl"
+            records = [
+                {
+                    "run_id": "p01_1",
+                    "cycle_id": "c_p01_1",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 2.0,
+                    "telemetry_source": f"observer@{win_spaced}",
+                    "external_observer_id": f"obs_{unix_spaced}",
+                    "shadow_recommendation": [
+                        {
+                            "rule": {"raw_prompt": prompt_sentinel},
+                            "recommended_action": ["should_drop", prompt_sentinel],
+                            "actual_action": 'guidance_mode="autonomous"',
+                            "reason": f"win={win_spaced}; unix={unix_spaced}; mnt={mnt_spaced}",
+                            "applied": "yes_not_a_bool",
+                            "role": {"nested": prompt_sentinel},
+                            "run_id": "p01_1",
+                            "cycle_id": "c_p01_1",
+                        },
+                        {
+                            "rule": "directed_for_mechanical_low",
+                            "recommended_action": 'guidance_mode="directed"',
+                            "actual_action": 'guidance_mode="autonomous"',
+                            "reason": "mechanical_low in autonomous mode",
+                            "applied": False,
+                        },
+                    ],
+                    "status": "completed",
+                    "rc": 0,
+                },
+                {
+                    "run_id": "p01_2",
+                    "cycle_id": "c_p01_2",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 1.0,
+                    "telemetry_source": {"raw_prompt": prompt_sentinel},
+                    "external_observer_id": [prompt_sentinel],
+                    "shadow_recommendation": [
+                        {
+                            "rule": "skip_inapplicable_visual_pass",
+                            "recommended_action": "skip_visual_pass",
+                            "applied": 1,
+                        }
+                    ],
+                    "status": "completed",
+                    "rc": 0,
+                },
+                eval_report.build_cycle_outcome_record(cycle_id="c_p01_1", acceptance="accepted"),
+                eval_report.build_cycle_outcome_record(cycle_id="c_p01_2", acceptance="accepted"),
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            json_text = json.dumps(report)
+            md_text = eval_report.render_markdown_report(report)
+
+            # Both JSON and Markdown must scrub spaced paths and nested non-string payloads
+            for label, payload in (("json", json_text), ("markdown", md_text)):
+                for leaked in (
+                    "PRIVATE_NAME",
+                    "Jane Doe",
+                    "My Files",
+                    "log.txt",
+                    prompt_sentinel,
+                    "raw_prompt",
+                    "yes_not_a_bool",
+                    "should_drop",
+                ):
+                    self.assertNotIn(leaked, payload, f"Leaked {leaked!r} in {label}")
+                self.assertIn("<redacted-path>", payload, f"Missing redaction placeholder in {label}")
+
+            # Non-string fields dropped; non-bool applied dropped; plain prose preserved
+            sr_list = report["cycles"][0]["shadow_recommendations"]
+            self.assertNotIn("rule", sr_list[0])
+            self.assertNotIn("recommended_action", sr_list[0])
+            self.assertNotIn("role", sr_list[0])
+            self.assertNotIn("applied", sr_list[0])
+            self.assertEqual(sr_list[0]["reason"], "win=<redacted-path>; unix=<redacted-path>; mnt=<redacted-path>")
+
+            self.assertEqual(sr_list[1]["rule"], "directed_for_mechanical_low")
+            self.assertEqual(sr_list[1]["reason"], "mechanical_low in autonomous mode")
+            self.assertIs(sr_list[1]["applied"], False)
+
+            sr_nonbool = report["cycles"][1]["shadow_recommendations"][0]
+            self.assertEqual(sr_nonbool["rule"], "skip_inapplicable_visual_pass")
+            self.assertNotIn("applied", sr_nonbool)
+            self.assertNotIn("telemetry_provenance", report["cycles"][1])
+
+    def test_eval_report_privacy_paren_paths_arbitrary_posix_and_non_string_cycle_id(self) -> None:
+        from core import eval_report
+
+        win_paren = "C:\\" + "Program Files (x86)\\PRIVATE_NAME\\log.txt"
+        posix_arbitrary = "/data/My Files/PRIVATE_NAME/log.txt"
+        prompt_sentinel = "PROMPT_SENTINEL"
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger_p01_edge.jsonl"
+            records = [
+                {
+                    "run_id": "p01e_1",
+                    "cycle_id": "c_p01e_1",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 2.0,
+                    "telemetry_source": f"observer@{win_paren}",
+                    "external_observer_id": f"obs_{posix_arbitrary}",
+                    "resume_from_cycle_id": {"raw_prompt": prompt_sentinel},
+                    "shadow_recommendation": [
+                        {
+                            "rule": "directed_for_mechanical_low",
+                            "recommended_action": f'guidance_mode="directed" ({posix_arbitrary})',
+                            "actual_action": 'guidance_mode="autonomous"',
+                            "reason": f"win={win_paren}; posix={posix_arbitrary}",
+                            "applied": False,
+                        }
+                    ],
+                    "status": "completed",
+                    "rc": 0,
+                },
+                {
+                    "run_id": "p01e_non_str_cid",
+                    "cycle_id": {"raw_prompt": prompt_sentinel},
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 1.0,
+                    "status": "completed",
+                    "rc": 0,
+                },
+                {
+                    "record_type": "cycle_outcome",
+                    "cycle_id": {"raw_prompt": prompt_sentinel},
+                    "acceptance": "accepted",
+                },
+                eval_report.build_cycle_outcome_record(cycle_id="c_p01e_1", acceptance="accepted"),
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            json_text = json.dumps(report)
+            md_text = eval_report.render_markdown_report(report)
+
+            for label, payload in (("json", json_text), ("markdown", md_text)):
+                for leaked in (
+                    "PRIVATE_NAME",
+                    "Program Files",
+                    "x86",
+                    "My Files",
+                    "log.txt",
+                    prompt_sentinel,
+                    "raw_prompt",
+                ):
+                    self.assertNotIn(leaked, payload, f"Leaked {leaked!r} in {label}")
+                self.assertIn("<redacted-path>", payload, f"Missing redaction placeholder in {label}")
+
+            # Non-string cycle_id is treated as unlinked/ignored; non-string resume_from_cycle_id dropped
+            self.assertEqual(len(report["cycles"]), 1)
+            self.assertEqual(report["cycles"][0]["cycle_id"], "c_p01e_1")
+            self.assertNotIn("resume_lineage", report["cycles"][0])
+            sr = report["cycles"][0]["shadow_recommendations"][0]
+            self.assertEqual(sr["reason"], "win=<redacted-path>; posix=<redacted-path>")
+            self.assertEqual(sr["recommended_action"], 'guidance_mode="directed" (<redacted-path>)')
+
+            # Plain prose and URLs are NOT mangled
+            self.assertEqual(eval_report._sanitize_report_str("checked pass 1 and pass 2"), "checked pass 1 and pass 2")
+            self.assertEqual(eval_report._sanitize_report_str("ratio 1/2"), "ratio 1/2")
+            self.assertEqual(
+                eval_report._sanitize_report_str("see https://example.com/a/b and http://example.com/c/d"),
+                "see https://example.com/a/b and http://example.com/c/d",
+            )
+
+            # build_cycle_outcome_record rejects non-string cycle_id
+            with self.assertRaises(ValueError):
+                eval_report.build_cycle_outcome_record(cycle_id={"raw_prompt": prompt_sentinel}, acceptance="accepted")  # type: ignore[arg-type]
+
+    def test_eval_report_privacy_spaced_filename_arbitrary_posix(self) -> None:
+        from core import eval_report
+
+        posix_spaced_file = "/data/My Files/log PRIVATE_NAME.txt"
+        with tempfile.TemporaryDirectory() as td:
+            lp = pathlib.Path(td) / "ledger_spaced_file.jsonl"
+            records = [
+                {
+                    "run_id": "sf_1",
+                    "cycle_id": "c_sf_1",
+                    "role": "builder",
+                    "engine": "claude",
+                    "model": "m1",
+                    "effort": "low",
+                    "duration_sec": 1.0,
+                    "telemetry_source": posix_spaced_file,
+                    "shadow_recommendation": [
+                        {
+                            "rule": "directed_for_mechanical_low",
+                            "recommended_action": 'guidance_mode="directed"',
+                            "actual_action": 'guidance_mode="autonomous"',
+                            "reason": f"saw {posix_spaced_file}",
+                            "applied": False,
+                        }
+                    ],
+                    "status": "completed",
+                    "rc": 0,
+                },
+                eval_report.build_cycle_outcome_record(cycle_id="c_sf_1", acceptance="accepted"),
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = eval_report.build_evaluation_report([lp])
+            json_text = json.dumps(report)
+            md_text = eval_report.render_markdown_report(report)
+
+            for label, payload in (("json", json_text), ("markdown", md_text)):
+                self.assertNotIn("PRIVATE_NAME", payload, f"Leaked PRIVATE_NAME in {label}")
+                self.assertNotIn("log PRIVATE_NAME.txt", payload, f"Leaked spaced filename in {label}")
+                self.assertIn("<redacted-path>", payload, f"Missing redaction placeholder in {label}")
+
+            sr = report["cycles"][0]["shadow_recommendations"][0]
+            self.assertEqual(sr["reason"], "saw <redacted-path>")
+            self.assertEqual(eval_report._sanitize_report_str("checked pass 1 and pass 2"), "checked pass 1 and pass 2")
+
+
+
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:
         import xml.etree.ElementTree as ET
