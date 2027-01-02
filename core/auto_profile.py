@@ -16,6 +16,11 @@ import pathlib
 import re
 from typing import Any
 
+try:
+    from core import capabilities as _capabilities
+except ImportError:
+    import capabilities as _capabilities  # type: ignore[no-redef]
+
 TRIAD_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 SKIP_DIRS = frozenset(
@@ -722,9 +727,12 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
     matched_adapter = adapters[0] if (len(stacks) == 1 and len(adapters) == 1) else None
 
     # Base builder/reviewer defaults (inherit verified adapter when single-stack match)
+    default_models = _capabilities.build_default_engine_models()
+    reviewer_effort_ranges = _capabilities.build_default_reviewer_engine_effort_ranges()
+    codex_reviewer_range = list(reviewer_effort_ranges["codex"])
     builder_cfg: dict[str, Any] = {
         "engine": "claude",
-        "default_model": "claude-opus-5-6",
+        "default_model": default_models["claude"],
         "mcp_config": None,
         "strict_mcp": True,
         "no_chrome": True,
@@ -734,8 +742,8 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
     }
     reviewer_cfg: dict[str, Any] = {
         "engine": "codex",
-        "default_model": "gpt-6.3-astra",
-        "effort_ranges": {"codex": ["medium", "high"]},
+        "default_model": default_models["codex"],
+        "effort_ranges": {"codex": list(codex_reviewer_range)},
         "max_passes": 2,
         "max_ledger_tokens": 250000,
         "max_images": 6,
@@ -752,7 +760,7 @@ def discover_profile(repo_path: str | pathlib.Path) -> dict[str, Any]:
             reviewer_cfg = dict(rbx_adapter.get("reviewer", reviewer_cfg))
     builder_cfg.setdefault("engine", "claude")
     reviewer_cfg.setdefault("engine", "codex")
-    reviewer_cfg.setdefault("effort_ranges", {"codex": ["medium", "high"]})
+    reviewer_cfg.setdefault("effort_ranges", {"codex": list(codex_reviewer_range)})
     reviewer_cfg.setdefault("max_passes", 2)
     reviewer_cfg.setdefault("max_ledger_tokens", 250000)
 
