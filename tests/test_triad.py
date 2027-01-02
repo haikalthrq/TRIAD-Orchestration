@@ -6805,6 +6805,648 @@ class TestIssue22Phase1TelemetryShadowAndAntiLoop(unittest.TestCase):
             self.assertEqual(eval_report._sanitize_report_str("checked pass 1 and pass 2"), "checked pass 1 and pass 2")
 
 
+class TestIssue22Phase21CapabilityMatrix(unittest.TestCase):
+    def test_backward_compatible_reexports(self) -> None:
+        from core import capabilities
+
+        self.assertEqual(orchestrator.SUPPORTED_ENGINES, ("claude", "codex", "agy", "omp"))
+        self.assertEqual(orchestrator.EFFORT_ORDER, ("low", "medium", "high", "xhigh", "max"))
+        self.assertEqual(
+            orchestrator.DEFAULT_ENGINE_MODELS,
+            {
+                "claude": "claude-opus-5-6",
+                "codex": "gpt-6.3-astra",
+                "agy": "gemini-4-neon-high",
+                "omp": "antigravity-cli/gemini-helium",
+            },
+        )
+        self.assertEqual(
+            orchestrator.DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES,
+            {"codex": ("medium", "high")},
+        )
+        self.assertEqual(
+            list(orchestrator.REVIEWER_ISOLATION_GUARANTEES.keys()),
+            ["codex", "claude", "agy", "omp", "omp_with_bash"],
+        )
+        self.assertEqual(
+            orchestrator.REVIEWER_ISOLATION_GUARANTEES,
+            capabilities.build_reviewer_isolation_guarantees(),
+        )
+        self.assertEqual(orchestrator.DEFAULT_REVIEWER_MAX_LEDGER_TOKENS, 250_000)
+
+    def test_isolation_helpers_exact_parity(self) -> None:
+        from core import capabilities
+
+        expected_reviewer_keys = {
+            "engine",
+            "pass",
+            "level",
+            "summary",
+            "os_readonly_sandbox",
+            "post_run_mutation_guard",
+            "warning",
+        }
+        expected_investigator_keys = {
+            "engine",
+            "role",
+            "level",
+            "read_only_enforced",
+            "shell_allowed",
+            "os_readonly_sandbox",
+            "mutation_guard",
+            "notes",
+            "warning",
+        }
+
+        for eng in ("claude", "codex", "agy", "omp", "unknown-eng"):
+            for pass_kind in ("visual", "binary"):
+                for allow_bash in (False, True):
+                    r_orch = orchestrator.get_reviewer_isolation_info(
+                        eng, pass_kind, omp_allow_bash=allow_bash
+                    )
+                    r_cap = capabilities.get_reviewer_isolation_info(
+                        eng, pass_kind, omp_allow_bash=allow_bash
+                    )
+                    self.assertEqual(r_orch, r_cap)
+                    self.assertEqual(set(r_orch.keys()), expected_reviewer_keys)
+                    if eng == "omp" and pass_kind == "binary" and allow_bash:
+                        self.assertEqual(r_orch["level"], "advisory_with_mutation_guard")
+                        self.assertIsNotNone(r_orch["warning"])
+                    else:
+                        self.assertIsNone(r_orch["warning"])
+                    self.assertEqual(r_orch["os_readonly_sandbox"], eng in ("codex", "agy"))
+
+            for no_shell in (False, True):
+                for allow_bash in (False, True):
+                    i_orch = orchestrator.get_investigator_isolation_info(
+                        eng, no_shell=no_shell, omp_allow_bash=allow_bash
+                    )
+                    i_cap = capabilities.get_investigator_isolation_info(
+                        eng, no_shell=no_shell, omp_allow_bash=allow_bash
+                    )
+                    self.assertEqual(i_orch, i_cap)
+                    self.assertEqual(set(i_orch.keys()), expected_investigator_keys)
+                    if eng == "omp" and (not no_shell) and allow_bash:
+                        self.assertFalse(i_orch["read_only_enforced"])
+                        self.assertIsNotNone(i_orch["warning"])
+                    elif eng in ("claude", "codex", "agy", "omp"):
+                        self.assertTrue(i_orch["read_only_enforced"])
+                        self.assertIsNone(i_orch["warning"])
+
+        self.assertEqual(
+            orchestrator.get_investigator_isolation_info("codex", no_shell=True)["notes"],
+            "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check (no CLI flag to fully disable read-only shell; --no-shell enforced via prompt guard).",
+        )
+        self.assertEqual(
+            orchestrator.get_investigator_isolation_info("claude", no_shell=True)["notes"],
+            "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed + Bash disallowed (--no-shell) + TRIAD post-run mutation check.",
+        )
+        self.assertEqual(
+            orchestrator.get_investigator_isolation_info("agy", no_shell=False)["notes"],
+            "--mode plan --sandbox + ephemeral settings (allow command(*), deny write_file/mcp/web) + TRIAD post-run mutation check.",
+        )
+        self.assertEqual(
+            orchestrator.get_investigator_isolation_info("agy", no_shell=True)["notes"],
+            "--mode plan --sandbox + ephemeral settings (deny command(*), write_file/mcp/web) + TRIAD post-run mutation check.",
+        )
+
+        # Independent literal expected payloads (catches shared regressions across capabilities & orchestrator)
+        expected_reviewer_payloads = {
+            "codex": {
+                "engine": "codex",
+                "pass": "visual",
+                "level": "os_sandbox",
+                "summary": "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check.",
+                "os_readonly_sandbox": True,
+                "post_run_mutation_guard": True,
+                "warning": None,
+            },
+            "claude": {
+                "engine": "claude",
+                "pass": "visual",
+                "level": "cli_plan_mode_and_tool_denylist",
+                "summary": "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed + TRIAD post-run mutation check (Pass 2 Bash is CLI-gated, not OS-sandboxed).",
+                "os_readonly_sandbox": False,
+                "post_run_mutation_guard": True,
+                "warning": None,
+            },
+            "agy": {
+                "engine": "agy",
+                "pass": "visual",
+                "level": "sandbox_and_deny_rules",
+                "summary": "--mode plan --sandbox + ephemeral deny settings (write_file/mcp/web; + command on Pass 1) + TRIAD post-run mutation check.",
+                "os_readonly_sandbox": True,
+                "post_run_mutation_guard": True,
+                "warning": None,
+            },
+            "omp": {
+                "engine": "omp",
+                "pass": "binary",
+                "level": "cli_tool_allowlist_no_shell",
+                "summary": "--no-tools --tools read,grep,glob (zero write/edit/bash/MCP tools) + TRIAD post-run mutation check.",
+                "os_readonly_sandbox": False,
+                "post_run_mutation_guard": True,
+                "warning": None,
+            },
+        }
+        for eng, expected in expected_reviewer_payloads.items():
+            self.assertEqual(
+                orchestrator.get_reviewer_isolation_info(eng, expected["pass"]),
+                expected,
+            )
+        self.assertEqual(
+            orchestrator.get_reviewer_isolation_info("omp", "binary", omp_allow_bash=True),
+            {
+                "engine": "omp",
+                "pass": "binary",
+                "level": "advisory_with_mutation_guard",
+                "summary": "OMP bash has NO OS-level read-only filesystem sandbox (verified on omp v19.8.14); run diff-guard on host or mount workspace read-only. TRIAD post-run mutation guard FAILS the run if any workspace file changes.",
+                "os_readonly_sandbox": False,
+                "post_run_mutation_guard": True,
+                "warning": "OMP technical Reviewer has --omp-allow-reviewer-bash enabled, but OMP has NO OS-level read-only filesystem sandbox. Prefer host-side `triad diff-guard --run-verifier` with default read/grep/glob tools, or mount the audited workspace read-only.",
+            },
+        )
+
+        expected_investigator_payloads = [
+            (
+                ("codex", False, False),
+                {
+                    "engine": "codex",
+                    "role": "investigator",
+                    "level": "os_sandbox",
+                    "read_only_enforced": True,
+                    "shell_allowed": True,
+                    "os_readonly_sandbox": True,
+                    "mutation_guard": True,
+                    "notes": "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("codex", True, False),
+                {
+                    "engine": "codex",
+                    "role": "investigator",
+                    "level": "os_sandbox",
+                    "read_only_enforced": True,
+                    "shell_allowed": False,
+                    "os_readonly_sandbox": True,
+                    "mutation_guard": True,
+                    "notes": "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check (no CLI flag to fully disable read-only shell; --no-shell enforced via prompt guard).",
+                    "warning": None,
+                },
+            ),
+            (
+                ("claude", False, False),
+                {
+                    "engine": "claude",
+                    "role": "investigator",
+                    "level": "cli_plan_mode_and_tool_denylist",
+                    "read_only_enforced": True,
+                    "shell_allowed": True,
+                    "os_readonly_sandbox": False,
+                    "mutation_guard": True,
+                    "notes": "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed (Bash is CLI-gated, not OS-sandboxed) + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("claude", True, False),
+                {
+                    "engine": "claude",
+                    "role": "investigator",
+                    "level": "cli_plan_mode_and_tool_denylist",
+                    "read_only_enforced": True,
+                    "shell_allowed": False,
+                    "os_readonly_sandbox": False,
+                    "mutation_guard": True,
+                    "notes": "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed + Bash disallowed (--no-shell) + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("agy", False, False),
+                {
+                    "engine": "agy",
+                    "role": "investigator",
+                    "level": "sandbox_and_deny_rules",
+                    "read_only_enforced": True,
+                    "shell_allowed": True,
+                    "os_readonly_sandbox": True,
+                    "mutation_guard": True,
+                    "notes": "--mode plan --sandbox + ephemeral settings (allow command(*), deny write_file/mcp/web) + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("agy", True, False),
+                {
+                    "engine": "agy",
+                    "role": "investigator",
+                    "level": "sandbox_and_deny_rules",
+                    "read_only_enforced": True,
+                    "shell_allowed": False,
+                    "os_readonly_sandbox": True,
+                    "mutation_guard": True,
+                    "notes": "--mode plan --sandbox + ephemeral settings (deny command(*), write_file/mcp/web) + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("omp", False, False),
+                {
+                    "engine": "omp",
+                    "role": "investigator",
+                    "level": "cli_tool_allowlist_no_shell",
+                    "read_only_enforced": True,
+                    "shell_allowed": False,
+                    "os_readonly_sandbox": False,
+                    "mutation_guard": True,
+                    "notes": "--no-tools --tools read,grep,glob (zero write/edit/bash/MCP tools) + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("omp", True, True),
+                {
+                    "engine": "omp",
+                    "role": "investigator",
+                    "level": "cli_tool_allowlist_no_shell",
+                    "read_only_enforced": True,
+                    "shell_allowed": False,
+                    "os_readonly_sandbox": False,
+                    "mutation_guard": True,
+                    "notes": "--no-tools --tools read,grep,glob (zero write/edit/bash/MCP tools) + TRIAD post-run mutation check.",
+                    "warning": None,
+                },
+            ),
+            (
+                ("omp", False, True),
+                {
+                    "engine": "omp",
+                    "role": "investigator",
+                    "level": "advisory_with_mutation_guard",
+                    "read_only_enforced": False,
+                    "shell_allowed": True,
+                    "os_readonly_sandbox": False,
+                    "mutation_guard": True,
+                    "notes": "OMP bash has NO OS-level read-only filesystem sandbox (verified on omp v19.8.14); run diff-guard on host or mount workspace read-only. TRIAD post-run mutation guard FAILS the run if any workspace file changes.",
+                    "warning": "OMP Investigator has --omp-allow-investigator-bash enabled, but OMP has NO OS-level read-only filesystem sandbox. Prefer default read/grep/glob tools or mount the investigated workspace read-only.",
+                },
+            ),
+        ]
+        for (eng, no_shell, allow_bash), expected in expected_investigator_payloads:
+            self.assertEqual(
+                orchestrator.get_investigator_isolation_info(
+                    eng, no_shell=no_shell, omp_allow_bash=allow_bash
+                ),
+                expected,
+            )
+
+    def test_engine_and_model_lookups_and_immutability(self) -> None:
+        from core import capabilities
+
+        for eng in capabilities.SUPPORTED_ENGINES:
+            cap = capabilities.get_engine_capability(eng)
+            self.assertEqual(cap["engine"], eng)
+            self.assertEqual(cap["default_model"], orchestrator.DEFAULT_ENGINE_MODELS[eng])
+            self.assertIs(cap["effort"]["cross_provider_effort_comparable"], False)
+            self.assertIs(cap["telemetry"]["cost_accounting_comparable_across_models"], False)
+
+            # Default model fallback when model is None or blank
+            self.assertEqual(
+                capabilities.get_model_capability(eng, None)["model"],
+                cap["default_model"],
+            )
+            self.assertEqual(
+                capabilities.get_model_capability(eng, "   ")["model"],
+                cap["default_model"],
+            )
+
+        with self.assertRaises(ValueError):
+            capabilities.get_engine_capability("nonexistent")
+        with self.assertRaises(ValueError):
+            capabilities.get_model_capability("nonexistent", "m1")
+
+        # Known AGY suffix-coupled model
+        helium = capabilities.get_model_capability("agy", "gemini-helium-medium")
+        self.assertTrue(helium["known"])
+        self.assertEqual(helium["effort_coupling"], "model_suffix")
+        self.assertEqual(helium["coupled_effort_tier"], "medium")
+        self.assertEqual(helium["recommended_guidance_mode"], "directed")
+
+        # Unknown AGY suffix-coupled model infers suffix safely (including mixed-case)
+        unk_agy = capabilities.get_model_capability("agy", "gemini-future-medium")
+        self.assertFalse(unk_agy["known"])
+        self.assertEqual(unk_agy["effort_coupling"], "model_suffix")
+        self.assertEqual(unk_agy["coupled_effort_tier"], "medium")
+        self.assertIs(unk_agy["cross_provider_effort_comparable"], False)
+        self.assertIs(unk_agy["cost_accounting_comparable_across_models"], False)
+
+        unk_agy_mixed = capabilities.get_model_capability("agy", "Gemini-Helium-Medium")
+        self.assertFalse(unk_agy_mixed["known"])
+        self.assertEqual(unk_agy_mixed["effort_coupling"], "model_suffix")
+        self.assertEqual(unk_agy_mixed["coupled_effort_tier"], "medium")
+        self.assertEqual(unk_agy_mixed["supported_efforts"], ["medium"])
+
+        # AGY non-tier suffixes remain independent
+        for non_tier in ("gemini-helium-preview", "gemini-4-neon-v2"):
+            nt_cap = capabilities.get_model_capability("agy", non_tier)
+            self.assertFalse(nt_cap["known"])
+            self.assertEqual(nt_cap["effort_coupling"], "independent")
+            self.assertIsNone(nt_cap["coupled_effort_tier"])
+            self.assertEqual(nt_cap["supported_efforts"], list(capabilities.EFFORT_ORDER))
+
+        # Telemetry output_format matches actual CLI invocations
+        self.assertEqual(
+            capabilities.get_engine_capability("claude")["telemetry"]["output_format"],
+            "stream_json",
+        )
+        self.assertEqual(
+            capabilities.get_engine_capability("codex")["telemetry"]["output_format"],
+            "text_log",
+        )
+        self.assertEqual(
+            capabilities.get_engine_capability("agy")["telemetry"]["output_format"],
+            "stream_json",
+        )
+        self.assertEqual(
+            capabilities.get_engine_capability("omp")["telemetry"]["output_format"],
+            "json_stream",
+        )
+
+        # Unknown non-AGY model returns safe engine-inherited defaults
+        unk_claude = capabilities.get_model_capability("claude", "claude-future-9")
+        self.assertFalse(unk_claude["known"])
+        self.assertEqual(unk_claude["effort_coupling"], "independent")
+        self.assertIsNone(unk_claude["coupled_effort_tier"])
+        self.assertEqual(unk_claude["supported_efforts"], list(capabilities.EFFORT_ORDER))
+
+        # Direct registry mutation is blocked (MappingProxyType / tuple)
+        with self.assertRaises(TypeError):
+            capabilities.ENGINE_CAPABILITIES["codex"]["default_model"] = "corrupted"  # type: ignore[index]
+        with self.assertRaises(AttributeError):
+            capabilities.MODEL_CAPABILITIES["agy"]["gemini-helium-high"]["supported_efforts"].clear()
+        with self.assertRaises(TypeError):
+            capabilities.ENGINE_CAPABILITIES["codex"] = {}  # type: ignore[index]
+        self.assertEqual(
+            capabilities.get_engine_capability("codex")["default_model"],
+            "gpt-6.3-astra",
+        )
+        self.assertEqual(
+            capabilities.get_model_capability("agy", "gemini-helium-high")["supported_efforts"],
+            ["high"],
+        )
+
+        # Returned snapshots/copies are fresh and mutable without affecting registry
+        snap = capabilities.list_capabilities()
+        snap["engines"]["codex"]["default_model"] = "mutated-snap"
+        snap["models"]["claude"]["claude-opus-5-6"]["supported_efforts"].clear()
+        fresh_snap = capabilities.list_capabilities()
+        self.assertEqual(fresh_snap["engines"]["codex"]["default_model"], "gpt-6.3-astra")
+        self.assertEqual(
+            fresh_snap["models"]["claude"]["claude-opus-5-6"]["supported_efforts"],
+            list(capabilities.EFFORT_ORDER),
+        )
+        json.dumps(fresh_snap)
+
+        # Deep-copy immutability check
+        mut_eng = capabilities.get_engine_capability("codex")
+        mut_eng["effort"]["supported_levels"].append("ultra")
+        mut_eng["default_model"] = "mutated"
+        fresh_eng = capabilities.get_engine_capability("codex")
+        self.assertEqual(fresh_eng["default_model"], "gpt-6.3-astra")
+        self.assertNotIn("ultra", fresh_eng["effort"]["supported_levels"])
+
+        mut_mod = capabilities.get_model_capability("claude", "claude-opus-5-6")
+        mut_mod["supported_efforts"].clear()
+        fresh_mod = capabilities.get_model_capability("claude", "claude-opus-5-6")
+        self.assertEqual(fresh_mod["supported_efforts"], list(capabilities.EFFORT_ORDER))
+
+    def test_non_equivalence_invariants_across_all_entries(self) -> None:
+        from core import capabilities
+
+        snap = capabilities.list_capabilities()
+        self.assertEqual(snap["schema_version"], "1.0")
+        self.assertIs(snap["cross_provider_effort_comparable"], False)
+        self.assertIs(snap["cost_accounting_comparable_across_models"], False)
+        for eng, ecap in snap["engines"].items():
+            self.assertIs(ecap["effort"]["cross_provider_effort_comparable"], False, eng)
+            self.assertIs(ecap["telemetry"]["cost_accounting_comparable_across_models"], False, eng)
+        for eng, models in snap["models"].items():
+            for mid, mcap in models.items():
+                self.assertIs(mcap["cross_provider_effort_comparable"], False, f"{eng}:{mid}")
+                self.assertIs(mcap["cost_accounting_comparable_across_models"], False, f"{eng}:{mid}")
+
+    def test_validate_engine_model_effort(self) -> None:
+        from unittest import mock
+
+        from core import capabilities
+
+        ok_res = capabilities.validate_engine_model_effort("codex", "gpt-6.3-astra", "medium")
+        self.assertIs(ok_res["ok"], True)
+        self.assertEqual(ok_res["errors"], [])
+
+        # Blank effort is treated as omitted
+        for blank in ("", "   "):
+            blank_res = capabilities.validate_engine_model_effort("codex", "gpt-6.3-astra", blank)
+            self.assertIs(blank_res["ok"], True)
+            self.assertIsNone(blank_res["effort"])
+            self.assertEqual(blank_res["errors"], [])
+
+        mismatch = capabilities.validate_engine_model_effort("agy", "gemini-helium-medium", "high")
+        self.assertIs(mismatch["ok"], False)
+        self.assertEqual(mismatch["coupled_effort_tier"], "medium")
+        self.assertTrue(any("mismatch" in e.lower() for e in mismatch["errors"]))
+
+        # Model-specific supported_efforts restriction is enforced even without suffix coupling
+        restricted_model = capabilities._freeze(
+            {
+                "claude": {
+                    "claude-restricted-test": {
+                        "engine": "claude",
+                        "model": "claude-restricted-test",
+                        "family": "claude-test",
+                        "known": True,
+                        "effort_coupling": "independent",
+                        "coupled_effort_tier": None,
+                        "supported_efforts": ["low", "medium"],
+                        "recommended_guidance_mode": None,
+                        "cross_provider_effort_comparable": False,
+                        "cost_accounting_comparable_across_models": False,
+                    }
+                }
+            }
+        )
+        with mock.patch.object(capabilities, "MODEL_CAPABILITIES", restricted_model):
+            res_ok = capabilities.validate_engine_model_effort("claude", "claude-restricted-test", "low")
+            self.assertIs(res_ok["ok"], True)
+            res_bad = capabilities.validate_engine_model_effort("claude", "claude-restricted-test", "high")
+            self.assertIs(res_bad["ok"], False)
+            self.assertTrue(any("claude-restricted-test" in e for e in res_bad["errors"]))
+
+        bad_effort = capabilities.validate_engine_model_effort("claude", "claude-opus-5-6", "turbo")
+        self.assertIs(bad_effort["ok"], False)
+        self.assertTrue(any("unsupported effort" in e.lower() for e in bad_effort["errors"]))
+
+        unk_model = capabilities.validate_engine_model_effort("claude", "claude-custom-x", "low")
+        self.assertIs(unk_model["ok"], True)
+        self.assertEqual(unk_model["errors"], [])
+        self.assertGreaterEqual(len(unk_model["warnings"]), 1)
+
+        bad_eng = capabilities.validate_engine_model_effort("bogus", "m1", "low")
+        self.assertIs(bad_eng["ok"], False)
+
+    def test_cli_capabilities_json_markdown_strict_and_invalid_engine(self) -> None:
+        import contextlib
+        import io
+
+        # JSON full matrix
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = orchestrator.main(["capabilities", "--format", "json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["schema_version"], "1.0")
+        self.assertIs(payload["cross_provider_effort_comparable"], False)
+        self.assertIn("codex", payload["engines"])
+
+        # Markdown single engine + model + valid effort
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = orchestrator.main(
+                [
+                    "capabilities",
+                    "--engine",
+                    "agy",
+                    "--model",
+                    "gemini-helium-medium",
+                    "--effort",
+                    "medium",
+                    "--format",
+                    "markdown",
+                    "--strict",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        md = buf.getvalue()
+        self.assertIn("Capability Matrix", md)
+        self.assertIn("gemini-helium-medium", md)
+        self.assertIn("OK: `true`", md)
+
+        # Non-strict validation failure returns 0 with validation.ok is False
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = orchestrator.main(
+                [
+                    "capabilities",
+                    "--engine",
+                    "agy",
+                    "--model",
+                    "gemini-helium-medium",
+                    "--effort",
+                    "high",
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        non_strict_payload = json.loads(buf.getvalue())
+        self.assertIs(non_strict_payload["validation"]["ok"], False)
+
+        # Markdown rendering of validation errors
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = orchestrator.main(
+                [
+                    "capabilities",
+                    "--engine",
+                    "agy",
+                    "--model",
+                    "gemini-helium-medium",
+                    "--effort",
+                    "high",
+                    "--format",
+                    "markdown",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        err_md = buf.getvalue()
+        self.assertIn("OK: `false`", err_md)
+        self.assertIn("- Error:", err_md)
+
+        # --strict returns 2 on AGY suffix mismatch
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = orchestrator.main(
+                [
+                    "capabilities",
+                    "--engine",
+                    "agy",
+                    "--model",
+                    "gemini-helium-medium",
+                    "--effort",
+                    "high",
+                    "--format",
+                    "json",
+                    "--strict",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        mismatch_payload = json.loads(buf.getvalue())
+        self.assertIs(mismatch_payload["validation"]["ok"], False)
+
+        # Invalid or explicitly blank engine always returns 2 (default & --strict)
+        for cli_args in (
+            ["capabilities", "--engine", "invalid-engine", "--format", "json"],
+            ["capabilities", "--engine", " ", "--format", "json"],
+            ["capabilities", "--engine", " ", "--format", "json", "--strict"],
+            ["capabilities", "--model", "gpt-6.3-astra", "--format", "json"],
+            ["capabilities", "--effort", "high", "--format", "json"],
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = orchestrator.main(cli_args)
+            self.assertEqual(rc, 2, f"Expected rc=2 for {cli_args}")
+            err_payload = json.loads(buf.getvalue())
+            self.assertIs(err_payload["ok"], False, f"Expected ok=False for {cli_args}")
+
+    def test_consistency_with_auto_profile_and_install_global(self) -> None:
+        from core import auto_profile, capabilities, install_global
+
+        default_models = capabilities.build_default_engine_models()
+        reviewer_ranges = capabilities.build_default_reviewer_engine_effort_ranges()
+
+        global_prof = install_global.default_global_profile_dict()
+        self.assertEqual(global_prof["builder"]["default_model"], default_models["claude"])
+        self.assertEqual(global_prof["reviewer"]["default_model"], default_models["codex"])
+        self.assertEqual(
+            global_prof["reviewer"]["effort_ranges"]["codex"],
+            list(reviewer_ranges["codex"]),
+        )
+        self.assertEqual(global_prof["investigator"]["default_model"], default_models["codex"])
+        self.assertEqual(global_prof["investigator"]["models"], default_models)
+
+        with tempfile.TemporaryDirectory() as td:
+            generated = auto_profile.discover_profile(pathlib.Path(td))
+        self.assertEqual(generated["builder"]["default_model"], default_models["claude"])
+        self.assertEqual(generated["reviewer"]["default_model"], default_models["codex"])
+        self.assertEqual(
+            generated["reviewer"]["effort_ranges"]["codex"],
+            list(reviewer_ranges["codex"]),
+        )
+
+        # Executable env vars match across registry and doctor helper
+        self.assertEqual(
+            capabilities.build_engine_executable_env_vars(),
+            {
+                "claude": "TRIAD_CLAUDE_EXE",
+                "codex": "TRIAD_CODEX_EXE",
+                "agy": "TRIAD_AGY_EXE",
+                "omp": "TRIAD_OMP_EXE",
+            },
+        )
+
 
 class TestRepoHygiene(unittest.TestCase):
     def test_all_json_files_valid_and_no_private_leaks(self) -> None:

@@ -41,6 +41,11 @@ except ImportError:
     import auto_profile as _auto_profile  # type: ignore[no-redef]
 
 try:
+    from core import capabilities as _capabilities
+except ImportError:
+    import capabilities as _capabilities  # type: ignore[no-redef]
+
+try:
     from core import eval_report as _eval_report
 except ImportError:
     import eval_report as _eval_report  # type: ignore[no-redef]
@@ -166,9 +171,9 @@ DEFAULT_MECHANICAL_PATTERNS = [
     r"\bformat(?:ting)? saja\b",
 ]
 
-SUPPORTED_ENGINES = ("claude", "codex", "agy", "omp")
+SUPPORTED_ENGINES = _capabilities.SUPPORTED_ENGINES
 
-EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+EFFORT_ORDER = _capabilities.EFFORT_ORDER
 
 BUILDER_GUIDANCE_MODES = ("autonomous", "directed")
 DEFAULT_DIRECTED_BUILDER_TIMEOUT_SEC = 900
@@ -185,12 +190,7 @@ RETRY_REASONS = (
     "unknown",
 )
 
-DEFAULT_ENGINE_MODELS = {
-    "claude": "claude-opus-5-6",
-    "codex": "gpt-6.3-astra",
-    "agy": "gemini-4-neon-high",
-    "omp": "antigravity-cli/gemini-helium",
-}
+DEFAULT_ENGINE_MODELS = _capabilities.build_default_engine_models()
 
 OMP_KNOWN_BUILTIN_TOOLS = frozenset(
     {
@@ -219,50 +219,14 @@ OMP_REVIEWER_VISUAL_TOOLS = ("read", "grep", "glob")
 OMP_REVIEWER_BINARY_TOOLS = ("read", "grep", "glob")
 OMP_REVIEWER_BINARY_BASH_TOOLS = ("read", "grep", "glob", "bash")
 
-REVIEWER_ISOLATION_GUARANTEES: dict[str, dict[str, str]] = {
-    "codex": {
-        "level": "os_sandbox",
-        "summary": "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check.",
-    },
-    "claude": {
-        "level": "cli_plan_mode_and_tool_denylist",
-        "summary": "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed + TRIAD post-run mutation check (Pass 2 Bash is CLI-gated, not OS-sandboxed).",
-    },
-    "agy": {
-        "level": "sandbox_and_deny_rules",
-        "summary": "--mode plan --sandbox + ephemeral deny settings (write_file/mcp/web; + command on Pass 1) + TRIAD post-run mutation check.",
-    },
-    "omp": {
-        "level": "cli_tool_allowlist_no_shell",
-        "summary": "--no-tools --tools read,grep,glob (zero write/edit/bash/MCP tools) + TRIAD post-run mutation check.",
-    },
-    "omp_with_bash": {
-        "level": "advisory_with_mutation_guard",
-        "summary": "OMP bash has NO OS-level read-only filesystem sandbox (verified on omp v19.8.14); run diff-guard on host or mount workspace read-only. TRIAD post-run mutation guard FAILS the run if any workspace file changes.",
-    },
-}
+REVIEWER_ISOLATION_GUARANTEES: dict[str, dict[str, str]] = (
+    _capabilities.build_reviewer_isolation_guarantees()
+)
 
 
 def get_reviewer_isolation_info(engine: str, pass_kind: str, *, omp_allow_bash: bool = False) -> dict[str, Any]:
     """Return honest isolation guarantee metadata and optional warning for a Reviewer configuration."""
-    key = "omp_with_bash" if (engine == "omp" and pass_kind == "binary" and omp_allow_bash) else engine
-    base = dict(REVIEWER_ISOLATION_GUARANTEES.get(key, {"level": "unknown", "summary": "Unknown engine isolation."}))
-    warning = (
-        "OMP technical Reviewer has --omp-allow-reviewer-bash enabled, but OMP has NO OS-level read-only "
-        "filesystem sandbox. Prefer host-side `triad diff-guard --run-verifier` with default read/grep/glob "
-        "tools, or mount the audited workspace read-only."
-        if key == "omp_with_bash"
-        else None
-    )
-    return {
-        "engine": engine,
-        "pass": pass_kind,
-        "level": base["level"],
-        "summary": base["summary"],
-        "os_readonly_sandbox": engine in ("codex", "agy"),
-        "post_run_mutation_guard": True,
-        "warning": warning,
-    }
+    return _capabilities.get_reviewer_isolation_info(engine, pass_kind, omp_allow_bash=omp_allow_bash)
 
 
 def get_investigator_isolation_info(
@@ -272,69 +236,16 @@ def get_investigator_isolation_info(
     omp_allow_bash: bool = False,
 ) -> dict[str, Any]:
     """Return honest isolation guarantee metadata and optional warning for an Investigator configuration."""
-    shell_allowed = (not no_shell) and (engine != "omp" or bool(omp_allow_bash))
-    key = "omp_with_bash" if (engine == "omp" and shell_allowed) else engine
-    base = dict(REVIEWER_ISOLATION_GUARANTEES.get(key, {"level": "unknown", "summary": "Unknown engine isolation."}))
-
-    if engine == "codex":
-        notes = (
-            "OS-level read-only sandbox (-s read-only) + --ignore-user-config + TRIAD post-run mutation check"
-            + (" (no CLI flag to fully disable read-only shell; --no-shell enforced via prompt guard)." if no_shell else ".")
-        )
-        read_only_enforced = True
-    elif engine == "claude":
-        notes = (
-            "--safe-mode --permission-mode plan --strict-mcp-config + Write/Edit disallowed"
-            + (" + Bash disallowed (--no-shell)" if no_shell else " (Bash is CLI-gated, not OS-sandboxed)")
-            + " + TRIAD post-run mutation check."
-        )
-        read_only_enforced = True
-    elif engine == "agy":
-        perm_note = (
-            "deny command(*), write_file/mcp/web"
-            if no_shell
-            else "allow command(*), deny write_file/mcp/web"
-        )
-        notes = (
-            f"--mode plan --sandbox + ephemeral settings ({perm_note}) "
-            "+ TRIAD post-run mutation check."
-        )
-        read_only_enforced = True
-    elif engine == "omp":
-        if shell_allowed:
-            notes = base["summary"]
-            read_only_enforced = False
-        else:
-            notes = base["summary"]
-            read_only_enforced = True
-    else:
-        notes = base["summary"]
-        read_only_enforced = False
-
-    warning = (
-        "OMP Investigator has --omp-allow-investigator-bash enabled, but OMP has NO OS-level read-only "
-        "filesystem sandbox. Prefer default read/grep/glob tools or mount the investigated workspace read-only."
-        if key == "omp_with_bash"
-        else None
+    return _capabilities.get_investigator_isolation_info(
+        engine, no_shell=no_shell, omp_allow_bash=omp_allow_bash
     )
-    return {
-        "engine": engine,
-        "role": "investigator",
-        "level": base["level"],
-        "read_only_enforced": read_only_enforced,
-        "shell_allowed": shell_allowed,
-        "os_readonly_sandbox": engine in ("codex", "agy"),
-        "mutation_guard": True,
-        "notes": notes,
-        "warning": warning,
-    }
 
 # Subscription-quota-safe default range for Codex Reviewer: `medium` handles routine/delta &
 # follow-up verification cleanly (~30k-65k tok), while `high` is reserved for full milestone /
 # P0 audits or explicit escalation. `xhigh` remains opt-in via `--effort xhigh` or profile override.
-DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES: dict[str, tuple[str, str]] = {
-    "codex": ("medium", "high"),
-}
+DEFAULT_REVIEWER_ENGINE_EFFORT_RANGES: dict[str, tuple[str, str]] = (
+    _capabilities.build_default_reviewer_engine_effort_ranges()
+)
 
 DEFAULT_REVIEWER_MAX_PASSES = 2
 DEFAULT_REVIEWER_MAX_LEDGER_TOKENS = 250_000
@@ -5756,6 +5667,30 @@ def _cmd_contact_sheet(args: argparse.Namespace) -> int:
     return int(_contact_sheet.main(_strip_leading_dashdash(args.extra)))
 
 
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    try:
+        snapshot = _capabilities.list_capabilities(
+            engine=args.engine,
+            model=args.model,
+            effort=args.effort,
+        )
+    except ValueError as exc:
+        if args.format == "json":
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.format == "markdown":
+        print(_capabilities.format_capabilities_markdown(snapshot), end="")
+    else:
+        print(json.dumps(snapshot, indent=2))
+    if args.strict:
+        validation = snapshot.get("validation")
+        if isinstance(validation, dict) and not validation.get("ok"):
+            return 2
+    return 0
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
         from core import install_global as _install_global
@@ -6117,6 +6052,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit non-zero unless default profile and all physical skill copies are installed",
     )
     pdoc.set_defaults(func=_cmd_doctor)
+
+    pcap = sub.add_parser(
+        "capabilities",
+        help="Inspect declarative engine/model capability matrix and validate (engine, model, effort)",
+    )
+    pcap.add_argument("--engine", default=None, help="Filter to a single engine (claude, codex, agy, omp)")
+    pcap.add_argument("--model", default=None, help="Optional model ID to resolve and validate (requires --engine)")
+    pcap.add_argument("--effort", default=None, help="Optional effort tier to validate (requires --engine)")
+    pcap.add_argument("--format", choices=["json", "markdown"], default="json")
+    pcap.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 2 if validation reports any error",
+    )
+    pcap.set_defaults(func=_cmd_capabilities)
 
     pig = sub.add_parser(
         "install-global",

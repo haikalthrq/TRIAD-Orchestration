@@ -23,6 +23,11 @@ import subprocess
 import sys
 from typing import Any
 
+try:
+    from core import capabilities as _capabilities
+except ImportError:
+    import capabilities as _capabilities  # type: ignore[no-redef]
+
 TRIAD_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL_SOURCE_DIR = TRIAD_ROOT / "skills" / "triad-orchestrator"
 
@@ -58,6 +63,8 @@ RULE_BODY = (
 
 def default_global_profile_dict() -> dict[str, Any]:
     """Return a clean, model-agnostic global default profile safe for any Git repository."""
+    default_models = _capabilities.build_default_engine_models()
+    reviewer_effort_ranges = _capabilities.build_default_reviewer_engine_effort_ranges()
     return {
         "name": "global-default-triad",
         "description": (
@@ -66,7 +73,7 @@ def default_global_profile_dict() -> dict[str, Any]:
         ),
         "builder": {
             "engine": "claude",
-            "default_model": "claude-opus-5-6",
+            "default_model": default_models["claude"],
             "mcp_config": None,
             "strict_mcp": True,
             "no_chrome": True,
@@ -89,20 +96,20 @@ def default_global_profile_dict() -> dict[str, Any]:
         },
         "reviewer": {
             "engine": "codex",
-            "default_model": "gpt-6.3-astra",
-            "effort_ranges": {"codex": ["medium", "high"]},
+            "default_model": default_models["codex"],
+            "effort_ranges": {"codex": list(reviewer_effort_ranges["codex"])},
             "max_passes": 2,
             "max_ledger_tokens": 250000,
             "max_images": 6,
         },
         "investigator": {
             "engine": "codex",
-            "default_model": "gpt-6.3-astra",
+            "default_model": default_models["codex"],
             "models": {
-                "codex": "gpt-6.3-astra",
-                "claude": "claude-opus-5-6",
-                "agy": "gemini-4-neon-high",
-                "omp": "antigravity-cli/gemini-helium",
+                "codex": default_models["codex"],
+                "claude": default_models["claude"],
+                "agy": default_models["agy"],
+                "omp": default_models["omp"],
             },
             "effort_range": ["low", "high"],
             "effort_ranges": {"codex": ["low", "high"]},
@@ -512,12 +519,7 @@ def doctor_report(
     binaries: dict[str, str | None] = {
         name: shutil.which(name) for name in ("python3", "python", "triad")
     }
-    for name, env_var in (
-        ("claude", "TRIAD_CLAUDE_EXE"),
-        ("codex", "TRIAD_CODEX_EXE"),
-        ("agy", "TRIAD_AGY_EXE"),
-        ("omp", "TRIAD_OMP_EXE"),
-    ):
+    for name, env_var in _capabilities.build_engine_executable_env_vars().items():
         binaries[name] = _detect_engine_binary(_orch, name, env_var)
 
     report = {
